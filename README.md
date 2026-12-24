@@ -12,7 +12,6 @@ j2n transforms compiled Java `.jar` archives into native JNI code and shared lib
 - [x] JNI code generation
 - [x] Native shared library generation
 - [x] Java method transformation
-- [ ] Native obfuscation (not planned)
 - [x] Cross-platform compilation (target follows the selected `rustc` host triple)
 - [x] Whitelist, blacklist and annotation-based method filtering
 - [x] Modular jar support (`module-info.class` includes the minimal loader package)
