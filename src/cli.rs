@@ -1,0 +1,189 @@
+use crate::pipeline::Options;
+use std::path::PathBuf;
+
+pub enum CliAction {
+    Run(Options),
+    Gui(Option<Options>),
+    Help,
+    Version,
+}
+
+pub const HELP_TEXT: &str = "\
+j2n - transpile .jar files into native JNI code and generate output .jar files
+
+USAGE:
+    j2n [OPTIONS] <jarFile> <outputDirectory>
+    j2n --gui [OPTIONS]
+
+OPTIONS:
+    -w, --white-list <FILE>     Only convert methods listed in FILE
+    -b, --black-list <FILE>     Never convert methods listed in FILE
+    -a, --annotations           With -a, convert methods annotated @Native and,
+                                in @Native classes, methods not annotated
+                                @NotNative
+        --custom-lib-dir <DIR>  Directory inside the jar for the native library
+                                (default: native0)
+        --plain-lib-name <NAME> Use System.loadLibrary(NAME) instead of extracting
+                                the native library; copies the library to the
+                                output directory
+        --keep-sources          Keep generated Rust sources and library in
+                                <outputDirectory>/j2n-gen
+        --debug                 Compatibility alias for --keep-sources
+        --rustc <PATH>          rustc executable to use (default: $J2N_RUSTC or rustc)
+    -p, --platform <PLATFORM>   Target platform: hotspot (default) or std_java
+    -l, --libraries <DIR>       Accepted for native-obfuscator compatibility;
+                                j2n converts the input jar and ignores DIR
+        --gui                   Launch the graphical interface
+    -h, --help                  Show this help
+    -V, --version               Show version
+
+FILTER FILE SYNTAX (one entry per line):
+    com/example/MyClass
+    com/example/MyClass#method
+    com/example/MyClass#method!(I)V
+    Patterns support * (within one package segment) and ** (any characters).
+    Whitelist/blacklist filters are applied before annotations when -a is set.
+";
+
+#[derive(Default)]
+struct Parsed {
+    whitelist: Option<PathBuf>,
+    blacklist: Option<PathBuf>,
+    annotations: bool,
+    custom_lib_dir: Option<String>,
+    plain_lib_name: Option<String>,
+    keep_sources: bool,
+    rustc: Option<PathBuf>,
+    gui: bool,
+}
+
+fn take_value(
+    arg: &str,
+    inline: Option<&str>,
+    args: &[String],
+    i: &mut usize,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for option {}", arg))
+}
+
+pub fn parse(args: &[String]) -> Result<CliAction, String> {
+    let mut p = Parsed::default();
+    let mut i = 0usize;
+    let mut positional: Vec<String> = Vec::new();
+    let mut no_more_options = false;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if no_more_options {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            no_more_options = true;
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match name {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--gui" => p.gui = true,
+            "-a" | "--annotations" => p.annotations = true,
+            "--keep-sources" | "--debug" => p.keep_sources = true,
+            "-l" | "--libraries" => {
+                let _ = take_value(name, inline, args, &mut i)?;
+            }
+            "-p" | "--platform" => {
+                let v = take_value(name, inline, args, &mut i)?;
+                match v.to_ascii_lowercase().as_str() {
+                    "hotspot" | "std_java" => {}
+                    "android" => {
+                        return Err(
+                            "platform 'android' is not supported by j2n (use hotspot or std_java)"
+                                .to_string(),
+                        )
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unknown platform '{}' (expected hotspot or std_java)",
+                            v
+                        ))
+                    }
+                }
+            }
+            "-w" | "--white-list" => {
+                let v = take_value(name, inline, args, &mut i)?;
+                p.whitelist = Some(PathBuf::from(v));
+            }
+            "-b" | "--black-list" => {
+                let v = take_value(name, inline, args, &mut i)?;
+                p.blacklist = Some(PathBuf::from(v));
+            }
+            "--custom-lib-dir" => {
+                let v = take_value(name, inline, args, &mut i)?;
+                p.custom_lib_dir = Some(v);
+            }
+            "--plain-lib-name" => {
+                let v = take_value(name, inline, args, &mut i)?;
+                p.plain_lib_name = Some(v);
+            }
+            "--rustc" => {
+                let v = take_value(name, inline, args, &mut i)?;
+                p.rustc = Some(PathBuf::from(v));
+            }
+            other => return Err(format!("unknown option: {}", other)),
+        }
+        i += 1;
+    }
+
+    let build = |jar: PathBuf, output: PathBuf| Options {
+        jar,
+        output,
+        whitelist: p.whitelist.clone(),
+        blacklist: p.blacklist.clone(),
+        annotations: p.annotations,
+        custom_lib_dir: p.custom_lib_dir.clone(),
+        plain_lib_name: p.plain_lib_name.clone(),
+        keep_sources: p.keep_sources,
+        rustc: p.rustc.clone(),
+    };
+
+    if p.gui {
+        if positional.is_empty() {
+            return Ok(CliAction::Gui(None));
+        }
+        if positional.len() != 2 {
+            return Err(
+                "--gui expects either no positional arguments or <jarFile> <outputDirectory>"
+                    .to_string(),
+            );
+        }
+        let jar = PathBuf::from(&positional[0]);
+        let output = PathBuf::from(&positional[1]);
+        return Ok(CliAction::Gui(Some(build(jar, output))));
+    }
+
+    if positional.len() != 2 {
+        return Err(
+            "expected <jarFile> and <outputDirectory> (use --help for usage)".to_string(),
+        );
+    }
+    let jar = PathBuf::from(&positional[0]);
+    let output = PathBuf::from(&positional[1]);
+    Ok(CliAction::Run(build(jar, output)))
+}

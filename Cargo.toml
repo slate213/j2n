@@ -1,0 +1,26 @@
+[package]
+name = "j2n"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Java bytecode to native JNI compiler"
+repository = "https://github.com/slate213/j2n"
+
+[[bin]]
+name = "j2n"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd"]
+
+[dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+rfd = { version = "0.15", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

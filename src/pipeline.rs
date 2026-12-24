@@ -1,0 +1,460 @@
+use crate::classfile::{
+    build_hidden_class, parse_code_attr, ClassFile, CodeInfo, ACC_ABSTRACT, ACC_NATIVE, ACC_STATIC,
+};
+use crate::descriptor::parse_method_descriptor;
+use crate::filter::MethodFilter;
+use crate::runtime_rs::RUNTIME;
+use crate::translate::translate_method;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const LOADER_CLASS: &[u8] = include_bytes!("../assets/loader/dev/j2n/Loader.class");
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub jar: PathBuf,
+    pub output: PathBuf,
+    pub whitelist: Option<PathBuf>,
+    pub blacklist: Option<PathBuf>,
+    pub annotations: bool,
+    pub custom_lib_dir: Option<String>,
+    pub plain_lib_name: Option<String>,
+    pub keep_sources: bool,
+    pub rustc: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunResult {
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub output_jar: PathBuf,
+    pub native_lib: Option<PathBuf>,
+    pub converted_methods: usize,
+    pub converted_classes: usize,
+    pub skipped_methods: usize,
+}
+
+struct ClassOutcome {
+    changed: bool,
+    converted: usize,
+    skipped: usize,
+}
+
+fn strip_entry(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("META-INF/") {
+        if upper.ends_with(".SF")
+            || upper.ends_with(".DSA")
+            || upper.ends_with(".RSA")
+            || upper.ends_with(".EC")
+            || upper.starts_with("META-INF/SIG-")
+            || upper == "META-INF/INDEX.LIST"
+        {
+            return true;
+        }
+    }
+    matches!(
+        name,
+        "dev/j2n/Loader.class" | "dev/j2n/Hidden.class" | "dev/j2n/loader.properties"
+    )
+}
+
+fn process_class(
+    cf: &mut ClassFile,
+    filter: &MethodFilter,
+    hidden_methods: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    rust_functions: &mut Vec<String>,
+) -> Result<ClassOutcome, String> {
+    let class_name = cf.class_name()?.to_vec();
+    let n_methods = cf.methods.len();
+    let mut patches: Vec<(usize, String, Vec<u8>, bool)> = Vec::new();
+    let mut converted = 0usize;
+    let mut skipped = 0usize;
+
+    for idx in 0..n_methods {
+        let method = &cf.methods[idx];
+        if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
+            continue;
+        }
+        let name = cf.member_name(method)?;
+        if name == b"<init>" {
+            continue;
+        }
+        if !filter.should_convert(cf, method) {
+            continue;
+        }
+        if cf.find_code_attr(method)?.is_none() {
+            continue;
+        }
+        let desc = cf.member_desc(method)?.to_vec();
+        let is_static = method.access_flags & ACC_STATIC != 0;
+        let hidden_name = format!("m{}", hidden_methods.len());
+        match translate_method(cf, method, &hidden_name) {
+            Ok(func) => {
+                hidden_methods.push((
+                    func.hidden_name.as_bytes().to_vec(),
+                    func.hidden_desc.clone(),
+                ));
+                rust_functions.push(func.rust);
+                patches.push((idx, hidden_name, desc, is_static));
+                converted += 1;
+            }
+            Err(_) => {
+                skipped += 1;
+            }
+        }
+    }
+
+    for (idx, hidden_name, desc, is_static) in &patches {
+        let md = parse_method_descriptor(desc)?;
+        let original_code = parse_code_attr(cf, &cf.methods[*idx])?
+            .ok_or_else(|| "missing code during patch".to_string())?;
+        let receiver_slots = if *is_static { 0usize } else { 1usize };
+        let needed = receiver_slots + md.param_width;
+        let max_locals = (original_code.max_locals as usize).max(needed).max(1);
+        let max_stack = needed.max(md.ret.kind.width()).max(1);
+        if max_locals > u16::MAX as usize || max_stack > u16::MAX as usize {
+            return Err("method requires too many locals or stack slots".to_string());
+        }
+        let max_locals = max_locals as u16;
+        let max_stack = max_stack as u16;
+        let (bridge, _) = crate::classfile::bridge_code(
+            cf,
+            b"dev/j2n/Hidden",
+            hidden_name.as_bytes(),
+            desc,
+            *is_static,
+            &class_name,
+            b"dev/j2n/Loader",
+            "ensure",
+        )?;
+        let ci = CodeInfo {
+            max_stack,
+            max_locals,
+            code: bridge,
+            exceptions: Vec::new(),
+        };
+        cf.set_method_code(*idx, Some(&ci))?;
+    }
+
+    Ok(ClassOutcome {
+        changed: converted > 0,
+        converted,
+        skipped,
+    })
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn host_info(host: &str) -> Result<(String, String, String), String> {
+    let arch = match host.split('-').next().unwrap_or("") {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "i686" | "i586" => "x86",
+        "armv7" | "armv7a" => "arm",
+        other => other,
+    };
+    let lower = host.to_ascii_lowercase();
+    let (os, ext) = if lower.contains("windows") {
+        ("windows", "dll")
+    } else if lower.contains("darwin") || lower.contains("apple") {
+        ("macos", "dylib")
+    } else if lower.contains("linux") {
+        ("linux", "so")
+    } else {
+        return Err(format!("unsupported rustc host triple: {}", host));
+    };
+    if arch.is_empty() {
+        return Err(format!("could not determine architecture from host triple: {}", host));
+    }
+    Ok((arch.to_string(), os.to_string(), ext.to_string()))
+}
+
+fn write_jar(
+    path: &Path,
+    entries: &[(String, Vec<u8>)],
+    extra: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("failed to create {}: {}", path.display(), e))?;
+    let mut zw = ZipWriter::new(BufWriter::new(file));
+    let extra_names: HashSet<&str> = extra.iter().map(|(n, _)| n.as_str()).collect();
+    let write_entry = |zw: &mut ZipWriter<BufWriter<File>>, name: &str, data: &[u8]| -> Result<(), String> {
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file(name, opts)
+            .map_err(|e| format!("zip start_file {}: {}", name, e))?;
+        zw.write_all(data)
+            .map_err(|e| format!("zip write {}: {}", name, e))?;
+        Ok(())
+    };
+    for (name, data) in entries {
+        if extra_names.contains(name.as_str()) {
+            continue;
+        }
+        write_entry(&mut zw, name, data)?;
+    }
+    for (name, data) in extra {
+        write_entry(&mut zw, name, data)?;
+    }
+    let mut w = zw.finish().map_err(|e| format!("failed to finish jar: {}", e))?;
+    w.flush().map_err(|e| format!("failed to flush jar: {}", e))?;
+    Ok(())
+}
+
+pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, String> {
+    if !opts.jar.is_file() {
+        return Err(format!("input jar not found: {}", opts.jar.display()));
+    }
+    fs::create_dir_all(&opts.output)
+        .map_err(|e| format!("failed to create output directory {}: {}", opts.output.display(), e))?;
+    let input_name = opts
+        .jar
+        .file_name()
+        .ok_or_else(|| "input jar has no file name".to_string())?
+        .to_os_string();
+    let output_jar = opts.output.join(&input_name);
+    let canon_in = fs::canonicalize(&opts.jar)
+        .map_err(|e| format!("failed to resolve input path: {}", e))?;
+    let canon_out = fs::canonicalize(&opts.output)
+        .map_err(|e| format!("failed to resolve output path: {}", e))?
+        .join(&input_name);
+    if canon_in == canon_out {
+        return Err("output jar would overwrite the input jar; choose a different output directory".to_string());
+    }
+
+    let filter = MethodFilter::from_files(
+        opts.whitelist.as_deref(),
+        opts.blacklist.as_deref(),
+        opts.annotations,
+    )?;
+
+    log("Reading input jar...");
+    let input_file = File::open(&opts.jar)
+        .map_err(|e| format!("failed to open {}: {}", opts.jar.display(), e))?;
+    let mut archive = ZipArchive::new(input_file)
+        .map_err(|e| format!("failed to open jar: {}", e))?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
+    let mut hidden_methods: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut rust_functions: Vec<String> = Vec::new();
+    let mut converted_methods = 0usize;
+    let mut skipped_methods = 0usize;
+    let mut converted_classes = 0usize;
+    let mut total_classes = 0usize;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("failed to read jar entry {}: {}", i, e))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|e| format!("bad jar entry name: {}", e))?
+            .into_owned();
+        let mut data = Vec::new();
+        entry
+            .read_to_end(&mut data)
+            .map_err(|e| format!("failed to read {}: {}", name, e))?;
+        drop(entry);
+        if strip_entry(&name) {
+            continue;
+        }
+        if name == "module-info.class" || name.ends_with("/module-info.class") {
+            if let Ok(mut cf) = ClassFile::parse(&data) {
+                if cf.add_module_package(b"dev/j2n").is_ok() {
+                    data = cf.to_bytes();
+                }
+            }
+            entries.push((name, data));
+            continue;
+        }
+        if !name.starts_with("META-INF/")
+            && name.ends_with(".class")
+            && !name.ends_with("module-info.class")
+        {
+            total_classes += 1;
+            if let Ok(mut cf) = ClassFile::parse(&data) {
+                let outcome = process_class(
+                    &mut cf,
+                    &filter,
+                    &mut hidden_methods,
+                    &mut rust_functions,
+                )?;
+                converted_methods += outcome.converted;
+                skipped_methods += outcome.skipped;
+                if outcome.changed {
+                    converted_classes += 1;
+                    data = cf.to_bytes();
+                }
+            }
+        }
+        entries.push((name, data));
+    }
+
+    log(&format!(
+        "Scanned {} classes: converted {} methods in {} classes, kept {} methods as bytecode",
+        total_classes, converted_methods, converted_classes, skipped_methods
+    ));
+
+    if hidden_methods.is_empty() {
+        log("No methods were converted; writing unchanged jar");
+        write_jar(&output_jar, &entries, &[])?;
+        return Ok(RunResult {
+            output_jar,
+            native_lib: None,
+            converted_methods,
+            converted_classes,
+            skipped_methods,
+        });
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let build_dir = if opts.keep_sources {
+        opts.output.join("j2n-gen")
+    } else {
+        std::env::temp_dir().join(format!("j2n-gen-{}-{}", std::process::id(), stamp))
+    };
+    fs::create_dir_all(&build_dir)
+        .map_err(|e| format!("failed to create build dir {}: {}", build_dir.display(), e))?;
+    let src_path = build_dir.join("native.rs");
+    let mut source = String::with_capacity(RUNTIME.len() + rust_functions.len() * 4096 + 512);
+    source.push_str(
+        "#![allow(unsafe_op_in_unsafe_fn, non_snake_case, non_camel_case_types, unused_variables, unused_mut, dead_code, unused_parens, unused_assignments, unused_must_use, unused_unsafe, unused_braces, unused_comparisons, unreachable_code, unreachable_patterns, overflowing_literals)]\n",
+    );
+    source.push_str(RUNTIME);
+    source.push('\n');
+    for f in &rust_functions {
+        source.push_str(f);
+        source.push('\n');
+    }
+    fs::write(&src_path, &source)
+        .map_err(|e| format!("failed to write {}: {}", src_path.display(), e))?;
+
+    let rustc_path = opts
+        .rustc
+        .clone()
+        .or_else(|| std::env::var_os("J2N_RUSTC").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("rustc"));
+    let vv = Command::new(&rustc_path)
+        .arg("-vV")
+        .output()
+        .map_err(|e| format!("failed to run rustc '{}': {}", rustc_path.display(), e))?;
+    if !vv.status.success() {
+        return Err(format!(
+            "rustc -vV failed: {}",
+            String::from_utf8_lossy(&vv.stderr).trim()
+        ));
+    }
+    let vv_text = String::from_utf8_lossy(&vv.stdout);
+    let host = vv_text
+        .lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .ok_or_else(|| "could not determine host triple from rustc -vV".to_string())?
+        .trim()
+        .to_string();
+    let (arch, os_name, ext) = host_info(&host)?;
+    let lib_name = format!("{}-{}.{}", arch, os_name, ext);
+    let lib_path = build_dir.join(&lib_name);
+
+    log(&format!(
+        "Compiling native library ({}) with {}...",
+        host,
+        rustc_path.display()
+    ));
+    let compile = Command::new(&rustc_path)
+        .arg("--edition=2021")
+        .arg("--crate-type=cdylib")
+        .arg("-O")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&lib_path)
+        .output()
+        .map_err(|e| format!("failed to run rustc '{}': {}", rustc_path.display(), e))?;
+    if !compile.status.success() {
+        let msg = format!(
+            "rustc failed ({}):\n{}\n{}",
+            compile.status,
+            String::from_utf8_lossy(&compile.stdout).trim(),
+            String::from_utf8_lossy(&compile.stderr).trim()
+        );
+        if !opts.keep_sources {
+            let _ = fs::remove_dir_all(&build_dir);
+        }
+        return Err(msg);
+    }
+    let lib_bytes =
+        fs::read(&lib_path).map_err(|e| format!("failed to read {}: {}", lib_path.display(), e))?;
+
+    let plain_name = opts
+        .plain_lib_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut config = String::new();
+    let mut extra: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut native_lib_out: Option<PathBuf> = None;
+
+    if let Some(pn) = plain_name {
+        config.push_str(&format!("plain={}\n", pn));
+        let plain_file = if os_name == "windows" {
+            format!("{}.{}", pn, ext)
+        } else {
+            format!("lib{}.{}", pn, ext)
+        };
+        let dest = opts.output.join(plain_file);
+        fs::copy(&lib_path, &dest)
+            .map_err(|e| format!("failed to copy native library to {}: {}", dest.display(), e))?;
+        native_lib_out = Some(dest);
+    } else {
+        let hash = format!("{:016x}", fnv1a(&lib_bytes));
+        let dir = opts
+            .custom_lib_dir
+            .as_deref()
+            .map(|s| s.replace('\\', "/"))
+            .map(|s| s.trim_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "native0".to_string());
+        let lib_entry = format!("{}/{}", dir, lib_name);
+        config.push_str(&format!(
+            "file={}\nname={}\nhash={}\n",
+            lib_entry, lib_name, hash
+        ));
+        extra.push((lib_entry, lib_bytes));
+    }
+    extra.push(("dev/j2n/loader.properties".to_string(), config.into_bytes()));
+    extra.push(("dev/j2n/Loader.class".to_string(), LOADER_CLASS.to_vec()));
+    let hidden = build_hidden_class(b"dev/j2n/Hidden", &hidden_methods)?;
+    extra.push(("dev/j2n/Hidden.class".to_string(), hidden));
+
+    write_jar(&output_jar, &entries, &extra)?;
+    log(&format!("Wrote {}", output_jar.display()));
+    if opts.keep_sources {
+        log(&format!("Generated Rust source kept in {}", build_dir.display()));
+        native_lib_out = Some(lib_path);
+    } else {
+        let _ = fs::remove_dir_all(&build_dir);
+    }
+
+    Ok(RunResult {
+        output_jar,
+        native_lib: native_lib_out,
+        converted_methods,
+        converted_classes,
+        skipped_methods,
+    })
+}
