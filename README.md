@@ -5,6 +5,8 @@
 
 j2n transforms compiled Java `.jar` archives into native JNI code and shared libraries. Java methods are translated to Rust, compiled with `rustc` into a platform shared library, embedded in the jar, and loaded automatically at runtime.
 
+This project was developed with reference to and inspired by [native-obfuscator](https://github.com/radioegor146/native-obfuscator). Full credit goes to its original author for the ideas and inspiration.
+
 ## Features
 
 - [x] `.jar` archive support
