@@ -2,7 +2,6 @@ use crate::descriptor::{parse_method_descriptor, MethodDesc};
 
 pub const ACC_PUBLIC: u16 = 0x0001;
 pub const ACC_STATIC: u16 = 0x0008;
-pub const ACC_SUPER: u16 = 0x0020;
 pub const ACC_NATIVE: u16 = 0x0100;
 pub const ACC_ABSTRACT: u16 = 0x0400;
 
@@ -692,21 +691,8 @@ pub fn member_annotations<'a>(class: &'a ClassFile, member: &'a Member) -> Vec<&
     annotation_attrs_class(class, &member.attributes)
 }
 
-pub fn build_hidden_class(class_name: &[u8], methods: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<u8>, String> {
-    let mut cf = ClassFile {
-        minor_version: 0,
-        major_version: 52,
-        cp: vec![Cp::Unused],
-        access_flags: ACC_PUBLIC | ACC_SUPER,
-        this_class: 0,
-        super_class: 0,
-        interfaces: Vec::new(),
-        fields: Vec::new(),
-        methods: Vec::new(),
-        attributes: Vec::new(),
-    };
-    cf.this_class = cf.add_class(class_name);
-    cf.super_class = cf.add_class(b"java/lang/Object");
+pub fn build_loader_class(template: &[u8], methods: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let mut cf = ClassFile::parse(template)?;
     for (name, desc) in methods {
         parse_method_descriptor(desc)?;
         let name_index = cf.add_utf8(name);
@@ -792,7 +778,7 @@ pub fn bridge_code(
         }
     }
 
-    // invokestatic Hidden.mN(desc)Ret
+    // invokestatic Loader.mN(desc)Ret
     code.push(0xb8);
     code.extend_from_slice(&hidden_ref.to_be_bytes());
 

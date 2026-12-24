@@ -50,15 +50,15 @@ com/example/MyClass#method!(I)V
 com/example/*#get**
 ```
 
-`*` matches within one package segment, `**` matches any characters. Blacklist entries take priority over whitelist entries. When `-a` is set, annotations are applied on top of the list filters: a method is converted if it is annotated `@Native`, or if its class is annotated `@Native` and the method is not annotated `@NotNative`. Methods that cannot be converted (for example `invokedynamic`, `jsr`/`ret`, or constructors) stay as normal Java bytecode so the output jar remains runnable.
+`*` matches within one package segment, `**` matches any characters. Blacklist entries take priority over whitelist entries. When `-a` is set, annotations are applied on top of the list filters: a method is converted if it is annotated `@Native`, or if its class is annotated `@Native` and the method is not annotated `@NotNative`. Methods that cannot be converted (for example `invokedynamic`, `jsr`/`ret`, or constructors with complex code before `super`/`this`) stay as normal Java bytecode so the output jar remains runnable.
 
 ## How It Works
 
-1. Each class is parsed and eligible methods are translated to Rust code using raw JNI FFI.
-2. The original method body is replaced with a small bridge that calls `dev/j2n/Loader.ensure()` and then the hidden static native method in `dev/j2n/Hidden`.
+1. Each class is parsed and eligible methods, including constructors, are translated to Rust code using raw JNI FFI.
+2. The original method body is replaced with a small bridge that calls `dev.j2n.Loader.ensure()` and then a static native method (`m0`, `m1`, ...) on the same `dev.j2n.Loader` class. Converted constructors keep only their `super`/`this` call in Java bytecode; the remaining body runs in native code.
 3. The generated Rust source and a small JNI runtime are compiled with `rustc --crate-type=cdylib`.
-4. The native library, hidden class, loader class and `loader.properties` are added to the output jar.
-5. At runtime the loader extracts the library to a temporary directory and calls `System.load` (or uses `System.loadLibrary` in plain mode).
+4. The native library, the single loader class (with its native methods) and `loader.properties` are added to the output jar.
+5. At runtime the loader extracts the library to a temporary directory and calls `System.load` (or uses `System.loadLibrary` in plain mode). If a jar is loaded by multiple classloaders, the loader copies the library to a unique path and loads it again so each classloader gets its own native library instance.
 
 ### Requirements
 
@@ -72,6 +72,7 @@ com/example/*#get**
 - Target architecture/OS is derived from `rustc -vV`; cross-compiling requires a configured Rust toolchain for that target.
 - `META-INF/versions/` classes and signature files are not patched (`META-INF/*.SF`, `*.DSA`, `*.RSA`, `*.EC` are removed).
 - Methods containing `invokedynamic` (for example Java 9+ string concatenation or lambdas) or `jsr`/`ret` are left as JVM bytecode.
+- Constructors are converted when their `super`/`this` call can be split from the rest of the body. Constructors that allocate objects, branch across, or store locals before that call fall back to bytecode.
 
 ## Built With
 

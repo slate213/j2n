@@ -39,10 +39,47 @@ pub fn translate_method(
     if mname == b"<init>" {
         return Err("constructor".to_string());
     }
+    translate_method_from(class, method, hidden_name, 0)
+}
+
+pub fn translate_constructor_from(
+    class: &ClassFile,
+    method: &Member,
+    hidden_name: &str,
+    start_pc: usize,
+) -> Result<TranslatedFunction, String> {
+    if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
+        return Err("abstract or native".to_string());
+    }
+    let mname = class.member_name(method)?;
+    if mname != b"<init>" {
+        return Err("not a constructor".to_string());
+    }
+    translate_method_from(class, method, hidden_name, start_pc)
+}
+
+fn translate_method_from(
+    class: &ClassFile,
+    method: &Member,
+    hidden_name: &str,
+    start_pc: usize,
+) -> Result<TranslatedFunction, String> {
     let desc = class.member_desc(method)?.to_vec();
     let md = parse_method_descriptor(&desc)?;
     let code = parse_code_attr(class, method)?.ok_or_else(|| "no Code attribute".to_string())?;
-    let insns = decode(&code.code)?;
+    let all_insns = decode(&code.code)?;
+    let start_idx = if start_pc == 0 {
+        0
+    } else {
+        all_insns
+            .iter()
+            .position(|insn| insn.pc == start_pc)
+            .ok_or_else(|| format!("start pc {} is not an instruction boundary", start_pc))?
+    };
+    let insns = &all_insns[start_idx..];
+    if insns.is_empty() {
+        return Err("empty bytecode range".to_string());
+    }
     let is_static = method.access_flags & ACC_STATIC != 0;
     let class_name = class.class_name()?.to_vec();
     let hidden_desc = hidden_descriptor(&class_name, &desc, is_static)?;
@@ -56,6 +93,9 @@ pub fn translate_method(
     }
     let mut exceptions = Vec::new();
     for e in &code.exceptions {
+        if (e.end_pc as usize) <= start_pc {
+            continue;
+        }
         let handler = *pc_map
             .get(&(e.handler_pc as usize))
             .ok_or_else(|| format!("handler pc {} is not an instruction boundary", e.handler_pc))?;
@@ -64,7 +104,12 @@ pub fn translate_method(
         } else {
             Some(class.cp_class_name(e.catch_type)?.to_vec())
         };
-        exceptions.push((e.start_pc, e.end_pc, handler, catch));
+        exceptions.push((
+            (e.start_pc as usize).max(start_pc) as u16,
+            e.end_pc,
+            handler,
+            catch,
+        ));
     }
 
     let mut t = MethodTranslator {
@@ -79,7 +124,7 @@ pub fn translate_method(
         next: 0,
         b: String::new(),
     };
-    t.gen_function(&insns, &code, hidden_name)?;
+    t.gen_function(insns, &code, hidden_name)?;
     Ok(TranslatedFunction {
         hidden_name: hidden_name.to_string(),
         hidden_desc,
@@ -219,7 +264,7 @@ impl<'a> MethodTranslator<'a> {
         };
         let _ = writeln!(
             self.b,
-            "#[no_mangle]\npub unsafe extern \"system\" fn Java_dev_j2n_Hidden_{}({}){} {{",
+            "#[no_mangle]\npub unsafe extern \"system\" fn Java_dev_j2n_Loader_{}({}){} {{",
             hidden_name, sig, ret_decl
         );
         let _ = writeln!(

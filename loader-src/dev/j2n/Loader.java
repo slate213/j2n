@@ -1,6 +1,5 @@
 package dev.j2n;
 
-import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -10,31 +9,22 @@ import java.util.Properties;
 import java.util.UUID;
 
 public final class Loader {
-    private static volatile boolean loaded;
+    private static boolean loaded;
 
     private Loader() {
     }
 
-    public static void ensure() {
-        if (!loaded) {
-            init();
-        }
-    }
-
-    private static synchronized void init() {
+    public static synchronized void ensure() {
         if (loaded) {
             return;
         }
         try {
             Properties p = new Properties();
-            InputStream cfg = Loader.class.getResourceAsStream("loader.properties");
-            if (cfg == null) {
-                throw new IllegalStateException("loader.properties not found");
-            }
-            try {
-                p.load(cfg);
-            } finally {
-                cfg.close();
+            try (InputStream in = Loader.class.getResourceAsStream("loader.properties")) {
+                if (in == null) {
+                    throw new IllegalStateException("loader.properties not found");
+                }
+                p.load(in);
             }
             String plain = p.getProperty("plain", "").trim();
             if (!plain.isEmpty()) {
@@ -46,15 +36,19 @@ public final class Loader {
                 if (file == null || name == null || hash == null) {
                     throw new IllegalStateException("bad loader.properties");
                 }
-                Path dir = Paths.get(System.getProperty("java.io.tmpdir"), "j2n-" + hash);
-                Files.createDirectories(dir);
+                Path dir = Files.createDirectories(
+                    Paths.get(System.getProperty("java.io.tmpdir"), "j2n-" + hash)
+                );
                 Path lib = dir.resolve(name);
-                ensureExtracted(file, lib);
+                if (!Files.isRegularFile(lib) || Files.size(lib) == 0) {
+                    extract(file, lib);
+                }
                 try {
                     System.load(lib.toAbsolutePath().toString());
                 } catch (UnsatisfiedLinkError first) {
-                    String unique = UUID.randomUUID().toString().replace("-", "");
-                    Path copy = dir.resolve(unique + "-" + name);
+                    Path copy = dir.resolve(
+                        UUID.randomUUID().toString().replace("-", "") + "-" + name
+                    );
                     Files.copy(lib, copy, StandardCopyOption.REPLACE_EXISTING);
                     try {
                         System.load(copy.toAbsolutePath().toString());
@@ -70,36 +64,22 @@ public final class Loader {
         }
     }
 
-    private static void ensureExtracted(String file, Path target) throws Exception {
-        if (Files.exists(target) && Files.size(target) > 0) {
-            return;
-        }
+    private static void extract(String file, Path target) throws Exception {
+        Path tmp = target.resolveSibling(
+            target.getFileName() + "." + System.nanoTime() + ".tmp"
+        );
         InputStream in = Loader.class.getResourceAsStream("/" + file);
         if (in == null) {
             throw new IllegalStateException("native library resource not found: " + file);
         }
-        Path dir = target.getParent();
-        String name = target.getFileName().toString();
-        Path tmp = dir.resolve(name + "." + System.nanoTime() + ".tmp");
-        try {
-            FileOutputStream out = new FileOutputStream(tmp.toFile());
-            try {
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                }
-            } finally {
-                out.close();
-            }
-        } finally {
-            in.close();
+        try (InputStream stream = in) {
+            Files.copy(stream, tmp, StandardCopyOption.REPLACE_EXISTING);
         }
         try {
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
         } catch (Throwable t) {
             Files.deleteIfExists(tmp);
-            if (!Files.exists(target) || Files.size(target) == 0) {
+            if (!Files.isRegularFile(target) || Files.size(target) == 0) {
                 throw t;
             }
         }

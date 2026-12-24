@@ -1,10 +1,11 @@
+use crate::bytecode::{decode, Insn, InsnKind};
 use crate::classfile::{
-    build_hidden_class, parse_code_attr, ClassFile, CodeInfo, ACC_ABSTRACT, ACC_NATIVE, ACC_STATIC,
+    build_loader_class, parse_code_attr, ClassFile, CodeInfo, ACC_ABSTRACT, ACC_NATIVE, ACC_STATIC,
 };
-use crate::descriptor::parse_method_descriptor;
+use crate::descriptor::{hidden_descriptor, parse_method_descriptor};
 use crate::filter::MethodFilter;
 use crate::runtime_rs::RUNTIME;
-use crate::translate::translate_method;
+use crate::translate::{translate_constructor_from, translate_method};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
@@ -65,6 +66,117 @@ fn strip_entry(name: &str) -> bool {
     )
 }
 
+fn constructor_split_pc(
+    cf: &ClassFile,
+    code: &CodeInfo,
+    insns: &[Insn],
+) -> Result<usize, String> {
+    if insns.is_empty() || insns[0].op != 0x2a {
+        return Err("constructor does not start with aload_0".to_string());
+    }
+    if cf.super_class == 0 {
+        return Err("class has no superclass".to_string());
+    }
+    let super_name = cf.cp_class_name(cf.super_class)?.to_vec();
+    let class_name = cf.class_name()?.to_vec();
+    let mut target = None;
+    for (i, insn) in insns.iter().enumerate() {
+        if insn.op == 0xbb {
+            return Err("new before super call".to_string());
+        }
+        if matches!(insn.op, 0xa8 | 0xa9 | 0xac..=0xb1 | 0xbf | 0xc9) {
+            return Err("control flow before super call".to_string());
+        }
+        if matches!(insn.op, 0x36..=0x4e | 0x84) {
+            return Err("local store before super call".to_string());
+        }
+        if insn.op == 0xb7 {
+            if let InsnKind::U16(idx) = insn.kind {
+                let (owner, name, _) = cf.resolve_member_ref(idx)?;
+                if name == b"<init>"
+                    && (owner == super_name.as_slice() || owner == class_name.as_slice())
+                {
+                    target = Some(i);
+                    break;
+                }
+            }
+        }
+    }
+    let ti = target.ok_or_else(|| "super constructor call not found".to_string())?;
+    if ti + 1 >= insns.len() {
+        return Err("constructor ends at super call".to_string());
+    }
+    let split = insns[ti + 1].pc;
+    for insn in &insns[..=ti] {
+        match &insn.kind {
+            InsnKind::Branch { target } if *target >= split => {
+                return Err("branch crosses super call".to_string());
+            }
+            InsnKind::TableSwitch {
+                default, targets, ..
+            } if *default >= split || targets.iter().any(|t| *t >= split) => {
+                return Err("switch crosses super call".to_string());
+            }
+            InsnKind::LookupSwitch { default, pairs } if *default >= split
+                || pairs.iter().any(|(_, t)| *t >= split) =>
+            {
+                return Err("switch crosses super call".to_string());
+            }
+            _ => {}
+        }
+    }
+    if code
+        .exceptions
+        .iter()
+        .any(|e| (e.start_pc as usize) < split || (e.handler_pc as usize) < split)
+    {
+        return Err("exception handler crosses super call".to_string());
+    }
+    Ok(split)
+}
+
+fn constructor_bridge_code(
+    cf: &mut ClassFile,
+    original_code: &CodeInfo,
+    split_pc: usize,
+    hidden_name: &[u8],
+    original_desc: &[u8],
+    class_name: &[u8],
+) -> Result<(Vec<u8>, u16, u16), String> {
+    if split_pc > original_code.code.len() {
+        return Err("constructor split is outside code".to_string());
+    }
+    let md = parse_method_descriptor(original_desc)?;
+    let hidden_desc = hidden_descriptor(class_name, original_desc, false)?;
+    let ensure_ref = cf.add_methodref(b"dev/j2n/Loader", b"ensure", b"()V");
+    let hidden_ref = cf.add_methodref(b"dev/j2n/Loader", hidden_name, &hidden_desc);
+    let mut code = original_code.code[..split_pc].to_vec();
+    code.push(0xb8);
+    code.extend_from_slice(&ensure_ref.to_be_bytes());
+    let mut slot = 0usize;
+    code.push(0x19);
+    code.push(slot as u8);
+    slot += 1;
+    for p in &md.params {
+        if slot > 255 {
+            return Err("too many parameters for constructor bridge".to_string());
+        }
+        code.push(p.kind.load_opcode());
+        code.push(slot as u8);
+        slot += p.kind.width();
+    }
+    code.push(0xb8);
+    code.extend_from_slice(&hidden_ref.to_be_bytes());
+    code.push(0xb1);
+    let needed = 1 + md.param_width;
+    let max_locals = (original_code.max_locals as usize).max(needed).max(1);
+    let max_stack = (original_code.max_stack as usize).max(needed).max(1);
+    if max_locals > u16::MAX as usize || max_stack > u16::MAX as usize {
+        return Err("constructor requires too many locals or stack slots".to_string());
+    }
+    Ok((code, max_stack as u16, max_locals as u16))
+}
+
 fn process_class(
     cf: &mut ClassFile,
     filter: &MethodFilter,
@@ -73,7 +185,7 @@ fn process_class(
 ) -> Result<ClassOutcome, String> {
     let class_name = cf.class_name()?.to_vec();
     let n_methods = cf.methods.len();
-    let mut patches: Vec<(usize, String, Vec<u8>, bool)> = Vec::new();
+    let mut patches: Vec<(usize, String, Vec<u8>, bool, Option<usize>)> = Vec::new();
     let mut converted = 0usize;
     let mut skipped = 0usize;
 
@@ -82,27 +194,47 @@ fn process_class(
         if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
             continue;
         }
-        let name = cf.member_name(method)?;
-        if name == b"<init>" {
-            continue;
-        }
+        let is_ctor = cf.member_name(method)? == b"<init>";
         if !filter.should_convert(cf, method) {
             continue;
         }
-        if cf.find_code_attr(method)?.is_none() {
-            continue;
-        }
+        let original_code = match parse_code_attr(cf, method)? {
+            Some(code) => code,
+            None => continue,
+        };
+        let split_pc = if is_ctor {
+            let insns = match decode(&original_code.code) {
+                Ok(insns) => insns,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            match constructor_split_pc(cf, &original_code, &insns) {
+                Ok(split) => Some(split),
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let desc = cf.member_desc(method)?.to_vec();
         let is_static = method.access_flags & ACC_STATIC != 0;
         let hidden_name = format!("m{}", hidden_methods.len());
-        match translate_method(cf, method, &hidden_name) {
+        let result = match split_pc {
+            Some(split) => translate_constructor_from(cf, method, &hidden_name, split),
+            None => translate_method(cf, method, &hidden_name),
+        };
+        match result {
             Ok(func) => {
                 hidden_methods.push((
                     func.hidden_name.as_bytes().to_vec(),
                     func.hidden_desc.clone(),
                 ));
                 rust_functions.push(func.rust);
-                patches.push((idx, hidden_name, desc, is_static));
+                patches.push((idx, hidden_name, desc, is_static, split_pc));
                 converted += 1;
             }
             Err(_) => {
@@ -111,29 +243,39 @@ fn process_class(
         }
     }
 
-    for (idx, hidden_name, desc, is_static) in &patches {
-        let md = parse_method_descriptor(desc)?;
+    for (idx, hidden_name, desc, is_static, split_pc) in &patches {
         let original_code = parse_code_attr(cf, &cf.methods[*idx])?
             .ok_or_else(|| "missing code during patch".to_string())?;
-        let receiver_slots = if *is_static { 0usize } else { 1usize };
-        let needed = receiver_slots + md.param_width;
-        let max_locals = (original_code.max_locals as usize).max(needed).max(1);
-        let max_stack = needed.max(md.ret.kind.width()).max(1);
-        if max_locals > u16::MAX as usize || max_stack > u16::MAX as usize {
-            return Err("method requires too many locals or stack slots".to_string());
-        }
-        let max_locals = max_locals as u16;
-        let max_stack = max_stack as u16;
-        let (bridge, _) = crate::classfile::bridge_code(
-            cf,
-            b"dev/j2n/Hidden",
-            hidden_name.as_bytes(),
-            desc,
-            *is_static,
-            &class_name,
-            b"dev/j2n/Loader",
-            "ensure",
-        )?;
+        let (bridge, max_stack, max_locals) = if let Some(split) = split_pc {
+            constructor_bridge_code(
+                cf,
+                &original_code,
+                *split,
+                hidden_name.as_bytes(),
+                desc,
+                &class_name,
+            )?
+        } else {
+            let md = parse_method_descriptor(desc)?;
+            let receiver_slots = if *is_static { 0usize } else { 1usize };
+            let needed = receiver_slots + md.param_width;
+            let max_locals = (original_code.max_locals as usize).max(needed).max(1);
+            let max_stack = needed.max(md.ret.kind.width()).max(1);
+            if max_locals > u16::MAX as usize || max_stack > u16::MAX as usize {
+                return Err("method requires too many locals or stack slots".to_string());
+            }
+            let (bridge, _) = crate::classfile::bridge_code(
+                cf,
+                b"dev/j2n/Loader",
+                hidden_name.as_bytes(),
+                desc,
+                *is_static,
+                &class_name,
+                b"dev/j2n/Loader",
+                "ensure",
+            )?;
+            (bridge, max_stack as u16, max_locals as u16)
+        };
         let ci = CodeInfo {
             max_stack,
             max_locals,
@@ -547,9 +689,8 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         extra.push((lib_entry, lib_bytes));
     }
     extra.push(("dev/j2n/loader.properties".to_string(), config.into_bytes()));
-    extra.push(("dev/j2n/Loader.class".to_string(), LOADER_CLASS.to_vec()));
-    let hidden = build_hidden_class(b"dev/j2n/Hidden", &hidden_methods)?;
-    extra.push(("dev/j2n/Hidden.class".to_string(), hidden));
+    let loader = build_loader_class(LOADER_CLASS, &hidden_methods)?;
+    extra.push(("dev/j2n/Loader.class".to_string(), loader));
 
     write_jar(&output_jar, &entries, &extra)?;
     log(&format!("Wrote {}", output_jar.display()));
