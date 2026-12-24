@@ -209,6 +209,52 @@ fn find_mingw_bin() -> Option<PathBuf> {
     })
 }
 
+#[cfg(windows)]
+fn user_env_var(name: &str) -> Option<String> {
+    let output = Command::new("reg")
+        .args(["query", r"HKCU\Environment", "/v", name])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let key = parts.next().unwrap_or("");
+        if !key.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let kind = parts.next().unwrap_or("");
+        if !kind.starts_with("REG_") {
+            continue;
+        }
+        let value = parts.collect::<Vec<_>>().join(" ");
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn rustc_from_env() -> Option<PathBuf> {
+    if let Some(value) = env::var_os("J2N_RUSTC") {
+        if !value.is_empty() {
+            return Some(PathBuf::from(value));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(value) = user_env_var("J2N_RUSTC") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    None
+}
+
 fn rustc_command(rustc_path: &Path, host: &str) -> Command {
     let mut cmd = Command::new(rustc_path);
     if host.to_ascii_lowercase().contains("windows-gnu") {
@@ -387,7 +433,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     let src_path = build_dir.join("native.rs");
     let mut source = String::with_capacity(RUNTIME.len() + rust_functions.len() * 4096 + 512);
     source.push_str(
-        "#![allow(unsafe_op_in_unsafe_fn, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_variables, unused_mut, dead_code, unused_parens, unused_assignments, unused_must_use, unused_unsafe, unused_braces, unused_comparisons, unreachable_code, unreachable_patterns, overflowing_literals)]\n",
+        "#![allow(unsafe_op_in_unsafe_fn, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_variables, unused_mut, unused_labels, dead_code, unused_parens, unused_assignments, unused_must_use, unused_unsafe, unused_braces, unused_comparisons, unreachable_code, unreachable_patterns, overflowing_literals)]\n",
     );
     source.push_str(RUNTIME);
     source.push('\n');
@@ -401,7 +447,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     let rustc_path = opts
         .rustc
         .clone()
-        .or_else(|| std::env::var_os("J2N_RUSTC").map(PathBuf::from))
+        .or_else(rustc_from_env)
         .unwrap_or_else(|| PathBuf::from("rustc"));
     let vv = Command::new(&rustc_path)
         .arg("-vV")

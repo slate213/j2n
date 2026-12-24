@@ -17,7 +17,7 @@ gui = ["dep:eframe", "dep:rfd"]
 [dependencies]
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
 rfd = { version = "0.15", optional = true }
 
 [profile.release]
