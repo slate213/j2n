@@ -1,10 +1,10 @@
 # j2n
 
-**Java bytecode to native JNI compiler written in Rust.**
+<p align="center">
+  Java Bytecode to Native JNI Compiler — Written in Rust
+</p>
 
-j2n is a Rust-based tool that converts compiled Java `.jar` archives into native JNI code and shared libraries.
-
-The goal is to provide a native Java code transformation tool with optional obfuscation capabilities.
+j2n is a Rust-based tool designed to transform compiled Java `.jar` archives into native JNI code and shared libraries, with optional obfuscation capabilities.
 
 > [!NOTE]
 > Precompiled binaries are available in the [Releases](https://github.com/slate213/j2n/releases).
@@ -21,23 +21,28 @@ The goal is to provide a native Java code transformation tool with optional obfu
 
 ## How It Works
 
-j2n aims to transform Java bytecode into native implementations using JNI. The generated code is then compiled into platform-specific shared libraries.
+j2n aims to transform Java bytecode into native implementations through JNI. The generated native code is then compiled into platform-specific shared libraries.
 
 ## Built With
 
-- **Rust** – Core implementation
-- **JNI** – Java Native Interface
-- **Java Bytecode** – Input format
+| Technology | Purpose |
+|:---|:---|
+| **Rust** | Core implementation |
+| **JNI** | Java Native Interface |
+| **Java Bytecode** | Input format |
+
+## Project Status
+
+> [!WARNING]
+> **Early Development**
+>
+> j2n is currently in its initial development stage. Features and functionality are subject to change.
+
+## Development
 
 > [!NOTE]
 > j2n is primarily developed with the assistance of Large Language Models (LLMs).
 
-## Project Status
-
-**Early Development**
-
-j2n is currently in its initial development stage. Features and functionality are subject to change.
-
 ## License
 
-[LICENSE](https://github.com/slate213/j2n/blob/main/LICENSE)
+See the [LICENSE](https://github.com/slate213/j2n/blob/main/LICENSE) file.
