@@ -153,6 +153,7 @@ pub struct App {
     custom_lib_dir: String,
     plain_lib_name: String,
     keep_sources: bool,
+    debug_report: bool,
     rustc: String,
     logs: Vec<String>,
     result: Option<Result<RunResult, String>>,
@@ -174,6 +175,7 @@ impl App {
             custom_lib_dir: String::new(),
             plain_lib_name: String::new(),
             keep_sources: false,
+            debug_report: false,
             rustc: String::new(),
             logs: Vec::new(),
             result: None,
@@ -196,6 +198,7 @@ impl App {
             app.custom_lib_dir = o.custom_lib_dir.unwrap_or_default();
             app.plain_lib_name = o.plain_lib_name.unwrap_or_default();
             app.keep_sources = o.keep_sources;
+            app.debug_report = o.debug_report;
             if let Some(p) = o.rustc {
                 app.rustc = p.to_string_lossy().into_owned();
             }
@@ -303,6 +306,7 @@ impl App {
             plain_lib_name: Self::opt_string(&self.plain_lib_name),
             keep_sources: self.keep_sources,
             rustc: Self::opt_path(&self.rustc),
+            debug_report: self.debug_report,
         };
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -479,6 +483,8 @@ impl eframe::App for App {
                     );
                 ui.add_enabled(enabled, egui::Checkbox::new(&mut self.keep_sources, "Keep sources"))
                     .on_hover_text("Keep generated Rust sources and native library in <output>/j2n-gen");
+                ui.add_enabled(enabled, egui::Checkbox::new(&mut self.debug_report, "Debug report"))
+                    .on_hover_text("Write j2n-debug.txt with options, timing, and conversion summary to the output directory");
             });
             path_row(
                 ui,

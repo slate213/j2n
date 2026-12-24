@@ -34,6 +34,7 @@ OPTIONS:
                                 output directory
         --keep-sources          Keep generated Rust sources and library in
                                 <outputDirectory>/j2n-gen
+        --debug-report          Write j2n-debug.txt with build info to output dir
         --debug                 Compatibility alias for --keep-sources
         --rustc <PATH>          rustc executable to use (default: $J2N_RUSTC or rustc)
     -p, --platform <PLATFORM>   Target platform: hotspot (default) or std_java
@@ -60,6 +61,7 @@ struct Parsed {
     custom_lib_dir: Option<String>,
     plain_lib_name: Option<String>,
     keep_sources: bool,
+    debug_report: bool,
     rustc: Option<PathBuf>,
     gui: bool,
     install_deps: bool,
@@ -117,6 +119,7 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
             "--install-deps" => p.install_deps = true,
             "-a" | "--annotations" => p.annotations = true,
             "--keep-sources" | "--debug" => p.keep_sources = true,
+            "--debug-report" => p.debug_report = true,
             "-l" | "--libraries" => {
                 let _ = take_value(name, inline, args, &mut i)?;
             }
@@ -173,6 +176,7 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
         plain_lib_name: p.plain_lib_name.clone(),
         keep_sources: p.keep_sources,
         rustc: p.rustc.clone(),
+        debug_report: p.debug_report,
     };
 
     if p.install_deps {

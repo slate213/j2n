@@ -33,6 +33,7 @@ pub struct Options {
     pub plain_lib_name: Option<String>,
     pub keep_sources: bool,
     pub rustc: Option<PathBuf>,
+    pub debug_report: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -724,6 +725,12 @@ fn strip_moved_fields(
 }
 
 pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, String> {
+    let started = std::time::Instant::now();
+    let mut compile_seconds: Option<f64> = None;
+    let mut cache_hit = false;
+    let target_host: String;
+    let target_lib: String;
+    let rustc_used: String;
     if !opts.jar.is_file() {
         return Err(format!("input jar not found: {}", opts.jar.display()));
     }
@@ -884,6 +891,22 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         ));
         write_jar(&output_jar, &entries, &[])?;
         log(&format!("Wrote {}", output_jar.display()));
+        log(&format!("Total time: {:.2}s", started.elapsed().as_secs_f64()));
+        if opts.debug_report {
+            let report_path = opts.output.join("j2n-debug.txt");
+            let mut body = String::new();
+            let _ = writeln!(body, "j2n debug report");
+            let _ = writeln!(body, "version: {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(body, "input: {}", opts.jar.display());
+            let _ = writeln!(body, "output: {}", output_jar.display());
+            let _ = writeln!(body, "converted_methods: {}", converted_methods);
+            let _ = writeln!(body, "converted_classes: {}", converted_classes);
+            let _ = writeln!(body, "skipped_methods: {}", skipped_methods);
+            let _ = writeln!(body, "total_seconds: {:.2}", started.elapsed().as_secs_f64());
+            fs::write(&report_path, body)
+                .map_err(|e| format!("failed to write {}: {}", report_path.display(), e))?;
+            log(&format!("Wrote debug report: {}", report_path.display()));
+        }
         return Ok(RunResult {
             output_jar,
             native_lib: None,
@@ -989,6 +1012,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         .map_err(|e| format!("failed to write {}: {}", src_path.display(), e))?;
 
     let rustc_path = resolve_rustc(opts.rustc.clone());
+    rustc_used = rustc_path.display().to_string();
     log(&format!("Checking rustc version: {}", rustc_path.display()));
     let vv = Command::new(&rustc_path)
         .arg("-vV")
@@ -1010,6 +1034,8 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     let (arch, os_name, ext) = host_info(&host)?;
     let lib_name = format!("{}-{}.{}", arch, os_name, ext);
     let lib_path = build_dir.join(&lib_name);
+    target_host = host.clone();
+    target_lib = lib_name.clone();
 
     log(&format!("Rust host target: {} (library {})", host, lib_name));
     let compile_flags = "opt-level=2 strip=debuginfo";
@@ -1082,10 +1108,12 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         }
         lib_bytes = fs::read(&lib_path)
             .map_err(|e| format!("failed to read {}: {}", lib_path.display(), e))?;
+        let secs = compile_start.elapsed().as_secs_f64();
+        compile_seconds = Some(secs);
         log(&format!(
             "Compiled native library: {} bytes in {:.2}s",
             lib_bytes.len(),
-            compile_start.elapsed().as_secs_f64()
+            secs
         ));
         if fs::create_dir_all(&cache_dir).is_ok() {
             let file_name = cache_path
@@ -1166,6 +1194,32 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         native_lib_out = Some(lib_path);
     } else {
         let _ = fs::remove_dir_all(&build_dir);
+    }
+    log(&format!("Total time: {:.2}s", started.elapsed().as_secs_f64()));
+    if opts.debug_report {
+        let report_path = opts.output.join("j2n-debug.txt");
+        let mut body = String::new();
+        let _ = writeln!(body, "j2n debug report");
+        let _ = writeln!(body, "version: {}", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(body, "input: {}", opts.jar.display());
+        let _ = writeln!(body, "output: {}", output_jar.display());
+        let _ = writeln!(body, "rustc: {}", rustc_used);
+        let _ = writeln!(body, "target: {} ({})", target_host, target_lib);
+        let _ = writeln!(body, "annotations: {}", opts.annotations);
+        let _ = writeln!(body, "keep_sources: {}", opts.keep_sources);
+        let _ = writeln!(body, "custom_lib_dir: {}", opts.custom_lib_dir.as_deref().unwrap_or("<default>"));
+        let _ = writeln!(body, "plain_lib_name: {}", opts.plain_lib_name.as_deref().unwrap_or("<embedded>"));
+        let _ = writeln!(body, "whitelist: {}", opts.whitelist.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<none>".to_string()));
+        let _ = writeln!(body, "blacklist: {}", opts.blacklist.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<none>".to_string()));
+        let _ = writeln!(body, "converted_methods: {}", converted_methods);
+        let _ = writeln!(body, "converted_classes: {}", converted_classes);
+        let _ = writeln!(body, "skipped_methods: {}", skipped_methods);
+        let _ = writeln!(body, "cache_hit: {}", cache_hit);
+        if let Some(secs) = compile_seconds { let _ = writeln!(body, "compile_seconds: {:.2}", secs); }
+        let _ = writeln!(body, "total_seconds: {:.2}", started.elapsed().as_secs_f64());
+        fs::write(&report_path, body)
+            .map_err(|e| format!("failed to write {}: {}", report_path.display(), e))?;
+        log(&format!("Wrote debug report: {}", report_path.display()));
     }
 
     Ok(RunResult {
