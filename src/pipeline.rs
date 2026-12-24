@@ -1044,6 +1044,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             host,
             rustc_path.display()
         ));
+        let compile_start = std::time::Instant::now();
         let compile = rustc_command(&rustc_path, &host)
             .arg("--edition=2021")
             .arg("--crate-type=cdylib")
@@ -1082,8 +1083,9 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         lib_bytes = fs::read(&lib_path)
             .map_err(|e| format!("failed to read {}: {}", lib_path.display(), e))?;
         log(&format!(
-            "Compiled native library: {} bytes",
-            lib_bytes.len()
+            "Compiled native library: {} bytes in {:.2}s",
+            lib_bytes.len(),
+            compile_start.elapsed().as_secs_f64()
         ));
         if fs::create_dir_all(&cache_dir).is_ok() {
             let file_name = cache_path
