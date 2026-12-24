@@ -7,7 +7,7 @@ j2n is a Rust-based tool that converts compiled Java `.jar` archives into native
 The goal is to provide a native Java code transformation tool with optional obfuscation capabilities.
 
 > [!NOTE]
-> j2n is primarily developed with the assistance of Large Language Models (LLMs).
+> Precompiled binaries are available in the [Releases](https://github.com/slate213/j2n/releases).
 
 ## Features
 
@@ -28,6 +28,9 @@ j2n aims to transform Java bytecode into native implementations using JNI. The g
 - **Rust** – Core implementation
 - **JNI** – Java Native Interface
 - **Java Bytecode** – Input format
+
+> [!NOTE]
+> j2n is primarily developed with the assistance of Large Language Models (LLMs).
 
 ## Project Status
 
