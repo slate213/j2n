@@ -1,3 +1,4 @@
+
 name: Rust
 
 on:
@@ -21,6 +22,7 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             binary: j2n
+
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: j2n.exe
@@ -49,11 +51,12 @@ jobs:
         with:
           name: ${{ matrix.binary }}
           path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          if-no-files-found: error
 
   release:
     needs: build
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
 
     steps:
       - name: Download all binaries
@@ -65,14 +68,11 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('snapshot-{0}', github.run_number) }}
-          name: ${{ github.ref_type == 'tag' && github.ref_name || github.event.head_commit.message }}
-          body: |
-            ${{ github.event.head_commit.message }}
-
-            Commit: ${{ github.sha }}
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
           files: |
             dist/j2n
             dist/j2n.exe
-          make_latest: ${{ github.ref_type == 'tag' && 'true' || 'false' }}
-          prerelease: ${{ github.ref_type != 'tag' }}
+          make_latest: true
+          prerelease: false
