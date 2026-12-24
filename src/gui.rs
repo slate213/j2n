@@ -1,9 +1,20 @@
 use crate::pipeline::{self, Options, RunResult};
 use eframe::egui;
 use rfd::FileDialog;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+
+fn cmd_out(line: &str) {
+    println!("[j2n] {}", line);
+    let _ = io::stdout().flush();
+}
+
+fn cmd_err(line: &str) {
+    eprintln!("[j2n] {}", line);
+    let _ = io::stderr().flush();
+}
 
 enum Msg {
     Log(String),
@@ -194,14 +205,18 @@ impl App {
         let jar = match Self::opt_path(&self.jar) {
             Some(jar) => jar,
             None => {
-                self.result = Some(Err("please choose an input jar file".into()));
+                let msg = "please choose an input jar file";
+                cmd_err(msg);
+                self.result = Some(Err(msg.into()));
                 return;
             }
         };
         let output = match Self::opt_path(&self.output) {
             Some(output) => output,
             None => {
-                self.result = Some(Err("please choose an output directory".into()));
+                let msg = "please choose an output directory";
+                cmd_err(msg);
+                self.result = Some(Err(msg.into()));
                 return;
             }
         };
@@ -221,11 +236,27 @@ impl App {
         self.logs.clear();
         self.result = None;
         self.running = true;
+        cmd_out(&format!(
+            "starting conversion: {} -> {}",
+            opts.jar.display(),
+            opts.output.display()
+        ));
         thread::spawn(move || {
             let mut log = |line: &str| {
+                cmd_out(line);
                 let _ = tx.send(Msg::Log(line.to_string()));
             };
             let res = pipeline::run(&opts, &mut log);
+            match &res {
+                Ok(r) => cmd_out(&format!(
+                    "done: converted {} methods in {} classes ({} kept as bytecode). Output: {}",
+                    r.converted_methods,
+                    r.converted_classes,
+                    r.skipped_methods,
+                    r.output_jar.display()
+                )),
+                Err(e) => cmd_err(&format!("error: {}", e)),
+            }
             let _ = tx.send(Msg::Done(res));
         });
     }
@@ -425,6 +456,7 @@ impl eframe::App for App {
 }
 
 pub fn launch(prefill: Option<Options>) -> Result<(), String> {
+    cmd_out("launching GUI");
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([820.0, 720.0])
