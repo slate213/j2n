@@ -1,7 +1,9 @@
 <h1 align="center">j2n</h1>
 <p align="center">
   Java Bytecode to Native JNI Compiler — Written in Rust 
-  **Multi-Platform in Progress**
+</p>
+<p align="center">
+  Only Supports Windows for now.
 </p>
 
 j2n transforms compiled Java `.jar` archives into native JNI code and shared libraries. Java methods are translated to Rust, compiled with `rustc` into a platform shared library, embedded in the jar, and loaded automatically at runtime.
