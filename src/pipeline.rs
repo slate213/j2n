@@ -6,6 +6,7 @@ use crate::filter::MethodFilter;
 use crate::runtime_rs::RUNTIME;
 use crate::translate::translate_method;
 use std::collections::HashSet;
+use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -182,6 +183,58 @@ fn host_info(host: &str) -> Result<(String, String, String), String> {
     Ok((arch.to_string(), os.to_string(), ext.to_string()))
 }
 
+fn find_mingw_bin() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let scoop_root = env::var_os("SCOOP")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("scoop")));
+    if let Some(root) = scoop_root {
+        candidates.push(
+            root.join("apps")
+                .join("mingw")
+                .join("current")
+                .join("bin"),
+        );
+    }
+    candidates.push(PathBuf::from(r"C:\mingw64\bin"));
+    candidates.push(PathBuf::from(r"C:\msys64\mingw64\bin"));
+    candidates.push(PathBuf::from(r"C:\msys64\ucrt64\bin"));
+    candidates.push(PathBuf::from(r"C:\Program Files\mingw64\bin"));
+    candidates.push(PathBuf::from(r"C:\MinGW\bin"));
+    candidates.push(PathBuf::from(r"C:\TDM-GCC-64\bin"));
+    candidates.into_iter().find(|dir| {
+        dir.join("x86_64-w64-mingw32-gcc.exe").is_file()
+            || dir.join("aarch64-w64-mingw32-gcc.exe").is_file()
+            || dir.join("gcc.exe").is_file()
+    })
+}
+
+fn rustc_command(rustc_path: &Path, host: &str) -> Command {
+    let mut cmd = Command::new(rustc_path);
+    if host.to_ascii_lowercase().contains("windows-gnu") {
+        let existing_path = env::var_os("PATH");
+        let has_gcc = existing_path.as_ref().map_or(false, |path| {
+            env::split_paths(path).any(|dir| {
+                dir.join("x86_64-w64-mingw32-gcc.exe").is_file()
+                    || dir.join("aarch64-w64-mingw32-gcc.exe").is_file()
+                    || dir.join("gcc.exe").is_file()
+            })
+        });
+        if !has_gcc {
+            if let Some(mingw_bin) = find_mingw_bin() {
+                let mut paths = vec![mingw_bin];
+                if let Some(path) = existing_path {
+                    paths.extend(env::split_paths(&path));
+                }
+                if let Ok(joined) = env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
+    }
+    cmd
+}
+
 fn write_jar(
     path: &Path,
     entries: &[(String, Vec<u8>)],
@@ -334,7 +387,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     let src_path = build_dir.join("native.rs");
     let mut source = String::with_capacity(RUNTIME.len() + rust_functions.len() * 4096 + 512);
     source.push_str(
-        "#![allow(unsafe_op_in_unsafe_fn, non_snake_case, non_camel_case_types, unused_variables, unused_mut, dead_code, unused_parens, unused_assignments, unused_must_use, unused_unsafe, unused_braces, unused_comparisons, unreachable_code, unreachable_patterns, overflowing_literals)]\n",
+        "#![allow(unsafe_op_in_unsafe_fn, non_snake_case, non_camel_case_types, non_upper_case_globals, unused_variables, unused_mut, dead_code, unused_parens, unused_assignments, unused_must_use, unused_unsafe, unused_braces, unused_comparisons, unreachable_code, unreachable_patterns, overflowing_literals)]\n",
     );
     source.push_str(RUNTIME);
     source.push('\n');
@@ -376,7 +429,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         host,
         rustc_path.display()
     ));
-    let compile = Command::new(&rustc_path)
+    let compile = rustc_command(&rustc_path, &host)
         .arg("--edition=2021")
         .arg("--crate-type=cdylib")
         .arg("-O")
@@ -386,12 +439,23 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         .output()
         .map_err(|e| format!("failed to run rustc '{}': {}", rustc_path.display(), e))?;
     if !compile.status.success() {
-        let msg = format!(
-            "rustc failed ({}):\n{}\n{}",
-            compile.status,
-            String::from_utf8_lossy(&compile.stdout).trim(),
-            String::from_utf8_lossy(&compile.stderr).trim()
-        );
+        let stdout = String::from_utf8_lossy(&compile.stdout);
+        let stderr = String::from_utf8_lossy(&compile.stderr);
+        let msg = if stderr.contains("linker `link.exe` not found")
+            || stderr.contains("msvc targets depend on the msvc linker")
+        {
+            format!(
+                "rustc failed: the MSVC linker `link.exe` was not found.\nInstall the Visual Studio C++ Build Tools, or use a GNU Rust toolchain with --rustc, J2N_RUSTC, or the GUI's rustc path field.\n{}",
+                stderr.trim()
+            )
+        } else {
+            format!(
+                "rustc failed ({}):\n{}\n{}",
+                compile.status,
+                stdout.trim(),
+                stderr.trim()
+            )
+        };
         if !opts.keep_sources {
             let _ = fs::remove_dir_all(&build_dir);
         }

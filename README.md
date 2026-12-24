@@ -64,6 +64,7 @@ com/example/*#get**
 
 - `j2n` itself is a single binary.
 - At runtime, converting jars needs `rustc` and a working native linker for that toolchain.
+- On Windows, if the selected `rustc` is the MSVC toolchain and `link.exe` is unavailable, install the Visual Studio C++ Build Tools or use a GNU Rust toolchain via `--rustc`, `J2N_RUSTC`, or the GUI. For `windows-gnu` hosts, `j2n` automatically adds common MinGW `bin` directories (including Scoop and MSYS2) to `PATH` when `gcc` is not already available.
 - Generated source is available with `--keep-sources` for debugging or manual compilation.
 
 ### Notes and Limitations
