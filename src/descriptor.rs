@@ -21,10 +21,6 @@ impl Kind {
         }
     }
 
-    pub fn is_ref(self) -> bool {
-        self == Kind::Ref
-    }
-
     pub fn native_type(self) -> &'static str {
         match self {
             Kind::Void => "()",
@@ -37,17 +33,6 @@ impl Kind {
             Kind::Float => "f32",
             Kind::Double => "f64",
             Kind::Ref => "jobject",
-        }
-    }
-
-    pub fn return_opcode(self) -> u8 {
-        match self {
-            Kind::Void => 0xb1,
-            Kind::Boolean | Kind::Byte | Kind::Char | Kind::Short | Kind::Int => 0xac,
-            Kind::Long => 0xad,
-            Kind::Float => 0xae,
-            Kind::Double => 0xaf,
-            Kind::Ref => 0xb0,
         }
     }
 

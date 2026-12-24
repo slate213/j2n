@@ -15,7 +15,7 @@ j2n transforms compiled Java `.jar` archives into native JNI code and shared lib
 - [ ] Native obfuscation (not planned)
 - [x] Cross-platform compilation (target follows the selected `rustc` host triple)
 - [x] Whitelist, blacklist and annotation-based method filtering
-- [x] Modular jar support (`module-info.class` is patched for the loader package)
+- [x] Modular jar support (`module-info.class` includes the minimal loader package)
 - [x] GUI (`--gui`, enabled by default) with file/folder pickers, drag-and-drop, and CLI parity in a single binary
 
 ## Usage
@@ -55,10 +55,10 @@ com/example/*#get**
 ## How It Works
 
 1. Each class is parsed and eligible methods, including constructors, are translated to Rust code using raw JNI FFI.
-2. The original method body is replaced with a small bridge that calls `dev.j2n.Loader.ensure()` and then a static native method (`m0`, `m1`, ...) on the same `dev.j2n.Loader` class. Converted constructors keep only their `super`/`this` call in Java bytecode; the remaining body runs in native code.
+2. Converted normal methods become direct `native` methods on their original class, exported under their JNI long symbol names, with no per-method bridge bytecode. Converted constructors keep only their `super`/`this` prologue and then call one private static native helper per converted constructor shape. Each converted class gets a `<clinit>` that calls `dev.j2n.Loader.ensure()` and, when needed, a static native helper for the original class initializer.
 3. The generated Rust source and a small JNI runtime are compiled with `rustc --crate-type=cdylib`.
-4. The native library, the single loader class (with its native methods) and `loader.properties` are added to the output jar.
-5. At runtime the loader extracts the library to a temporary directory and calls `System.load` (or uses `System.loadLibrary` in plain mode). If a jar is loaded by multiple classloaders, the loader copies the library to a unique path and loads it again so each classloader gets its own native library instance.
+4. The native library and a minimal `dev.j2n.Loader` class are added to the output jar. The loader has no generated native method table and no properties file.
+5. At runtime the loader extracts the library to a unique temporary file and calls `System.load` (or uses `System.loadLibrary` in plain mode). If a jar is loaded by multiple classloaders, each loader initialization extracts its own unique temporary file so every classloader gets its own native library instance.
 
 ### Requirements
 
@@ -72,6 +72,7 @@ com/example/*#get**
 - Target architecture/OS is derived from `rustc -vV`; cross-compiling requires a configured Rust toolchain for that target.
 - `META-INF/versions/` classes and signature files are not patched (`META-INF/*.SF`, `*.DSA`, `*.RSA`, `*.EC` are removed).
 - Methods containing `invokedynamic` (for example Java 9+ string concatenation or lambdas) or `jsr`/`ret` are left as JVM bytecode.
+- Interface default and static methods are left as JVM bytecode because the JVM does not permit `native` interface methods.
 - Constructors are converted when their `super`/`this` call can be split from the rest of the body. Constructors that allocate objects, branch across, or store locals before that call fall back to bytecode.
 
 ## Built With

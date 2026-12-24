@@ -1,9 +1,9 @@
-use crate::descriptor::{parse_method_descriptor, MethodDesc};
-
-pub const ACC_PUBLIC: u16 = 0x0001;
+pub const ACC_INTERFACE: u16 = 0x0200;
+pub const ACC_PRIVATE: u16 = 0x0002;
 pub const ACC_STATIC: u16 = 0x0008;
 pub const ACC_NATIVE: u16 = 0x0100;
 pub const ACC_ABSTRACT: u16 = 0x0400;
+pub const ACC_SYNTHETIC: u16 = 0x1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cp {
@@ -584,19 +584,15 @@ impl ClassFile {
     }
 
     pub fn set_method_code(&mut self, method_idx: usize, code: Option<&CodeInfo>) -> Result<(), String> {
-        let code_name_idx = if code.is_some() {
-            Some(self.add_utf8(b"Code"))
-        } else {
-            None
-        };
+        let code_name_idx = self.add_utf8(b"Code");
         let method = self
             .methods
             .get_mut(method_idx)
             .ok_or_else(|| "method index out of range".to_string())?;
-        method.attributes.retain(|a| a.name_index != code_name_idx.unwrap_or(u16::MAX));
+        method.attributes.retain(|a| a.name_index != code_name_idx);
         if let Some(code) = code {
             method.attributes.push(Attribute {
-                name_index: code_name_idx.unwrap(),
+                name_index: code_name_idx,
                 info: code.to_bytes(),
             });
         }
@@ -691,97 +687,22 @@ pub fn member_annotations<'a>(class: &'a ClassFile, member: &'a Member) -> Vec<&
     annotation_attrs_class(class, &member.attributes)
 }
 
-pub fn build_loader_class(template: &[u8], methods: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<u8>, String> {
+pub fn build_loader_class(
+    template: &[u8],
+    replacements: &[(&[u8], &[u8])],
+) -> Result<Vec<u8>, String> {
     let mut cf = ClassFile::parse(template)?;
-    for (name, desc) in methods {
-        parse_method_descriptor(desc)?;
-        let name_index = cf.add_utf8(name);
-        let descriptor_index = cf.add_utf8(desc);
-        cf.methods.push(Member {
-            access_flags: ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
-            name_index,
-            descriptor_index,
-            attributes: Vec::new(),
-        });
-    }
-    Ok(cf.to_bytes())
-}
-
-pub fn bridge_code(
-    cp: &mut ClassFile,
-    hidden_class: &[u8],
-    hidden_method: &[u8],
-    original_desc: &[u8],
-    is_static: bool,
-    class_name: &[u8],
-    loader_class: &[u8],
-    loader_method: &str,
-) -> Result<(Vec<u8>, MethodDesc), String> {
-    let md = parse_method_descriptor(original_desc)?;
-    let mut hidden_params: Vec<u8> = Vec::new();
-    if is_static {
-        hidden_params.push(b'(');
-    } else {
-        hidden_params.push(b'(');
-        hidden_params.push(b'L');
-        hidden_params.extend_from_slice(class_name);
-        hidden_params.push(b';');
-    }
-    let params_start = original_desc
-        .iter()
-        .position(|&b| b == b')')
-        .ok_or_else(|| "bad method descriptor".to_string())?;
-    hidden_params.extend_from_slice(&original_desc[1..params_start + 1]);
-    hidden_params.extend_from_slice(&md.ret.raw);
-    let hidden_desc = hidden_params;
-
-    let ensure_ref = cp.add_methodref(loader_class, loader_method.as_bytes(), b"()V");
-    let hidden_ref = cp.add_methodref(hidden_class, hidden_method, &hidden_desc);
-
-    let mut code: Vec<u8> = Vec::new();
-
-    // invokestatic Loader.ensure()V
-    code.push(0xb8);
-    code.extend_from_slice(&ensure_ref.to_be_bytes());
-
-    let mut slot: usize = 0;
-    if !is_static {
-        code.push(0x19);
-        code.push(slot as u8);
-        slot += 1;
-    }
-    for p in &md.params {
-        let op = p.kind.load_opcode();
-        if p.kind.is_ref() {
-            if slot > 255 {
-                return Err("too many parameters for bridge".to_string());
+    for entry in &mut cf.cp {
+        if let Cp::Utf8(value) = entry {
+            for (from, to) in replacements {
+                loop {
+                    let Some(pos) = value.windows(from.len()).position(|w| w == *from) else {
+                        break;
+                    };
+                    value.splice(pos..pos + from.len(), to.iter().copied());
+                }
             }
-            code.push(op);
-            code.push(slot as u8);
-            slot += 1;
-        } else if p.kind == crate::descriptor::Kind::Long
-            || p.kind == crate::descriptor::Kind::Double
-        {
-            if slot > 255 {
-                return Err("too many parameters for bridge".to_string());
-            }
-            code.push(op);
-            code.push(slot as u8);
-            slot += 2;
-        } else {
-            if slot > 255 {
-                return Err("too many parameters for bridge".to_string());
-            }
-            code.push(op);
-            code.push(slot as u8);
-            slot += 1;
         }
     }
-
-    // invokestatic Loader.mN(desc)Ret
-    code.push(0xb8);
-    code.extend_from_slice(&hidden_ref.to_be_bytes());
-
-    code.push(md.ret.kind.return_opcode());
-    Ok((code, md))
+    Ok(cf.to_bytes())
 }

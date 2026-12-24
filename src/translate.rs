@@ -9,8 +9,6 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 pub struct TranslatedFunction {
-    pub hidden_name: String,
-    pub hidden_desc: Vec<u8>,
     pub rust: String,
 }
 
@@ -30,7 +28,6 @@ pub struct MethodTranslator<'a> {
 pub fn translate_method(
     class: &ClassFile,
     method: &Member,
-    hidden_name: &str,
 ) -> Result<TranslatedFunction, String> {
     if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
         return Err("abstract or native".to_string());
@@ -39,33 +36,100 @@ pub fn translate_method(
     if mname == b"<init>" {
         return Err("constructor".to_string());
     }
-    translate_method_from(class, method, hidden_name, 0)
+    let name = mname.to_vec();
+    let desc = class.member_desc(method)?.to_vec();
+    let is_static = method.access_flags & ACC_STATIC != 0;
+    translate_body(class, method, &name, &desc, is_static, 0)
 }
 
-pub fn translate_constructor_from(
+pub fn translate_constructor_body(
     class: &ClassFile,
     method: &Member,
-    hidden_name: &str,
+    helper_name: &str,
     start_pc: usize,
 ) -> Result<TranslatedFunction, String> {
     if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
         return Err("abstract or native".to_string());
     }
-    let mname = class.member_name(method)?;
-    if mname != b"<init>" {
+    if class.member_name(method)? != b"<init>" {
         return Err("not a constructor".to_string());
     }
-    translate_method_from(class, method, hidden_name, start_pc)
+    let desc = class.member_desc(method)?.to_vec();
+    let helper_desc = hidden_descriptor(class.class_name()?, &desc, false)?;
+    translate_body(class, method, helper_name.as_bytes(), &helper_desc, true, start_pc)
 }
 
-fn translate_method_from(
+pub fn translate_helper_body(
     class: &ClassFile,
     method: &Member,
-    hidden_name: &str,
+    helper_name: &str,
+    helper_desc: &[u8],
+) -> Result<TranslatedFunction, String> {
+    if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
+        return Err("abstract or native".to_string());
+    }
+    translate_body(class, method, helper_name.as_bytes(), helper_desc, true, 0)
+}
+
+fn push_jni_encoded(out: &mut String, bytes: &[u8]) {
+    let mut push = |c: char| {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if c == '/' {
+            out.push('_');
+        } else if c == '_' {
+            out.push_str("_1");
+        } else if c == ';' {
+            out.push_str("_2");
+        } else if c == '[' {
+            out.push_str("_3");
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in c.encode_utf16(&mut buf) {
+                let _ = write!(out, "_0{:04x}", unit);
+            }
+        }
+    };
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        for c in s.chars() {
+            push(c);
+        }
+    } else {
+        for &b in bytes {
+            push(b as char);
+        }
+    }
+}
+
+fn jni_symbol(class_name: &[u8], method_name: &[u8], desc: &[u8]) -> String {
+    let mut out = String::from("Java_");
+    push_jni_encoded(&mut out, class_name);
+    out.push('_');
+    push_jni_encoded(&mut out, method_name);
+    out.push_str("__");
+    let args = desc
+        .iter()
+        .position(|&b| b == b'(')
+        .map(|i| &desc[i + 1..])
+        .unwrap_or(desc);
+    let args = args
+        .iter()
+        .position(|&b| b == b')')
+        .map(|i| &args[..i])
+        .unwrap_or(args);
+    push_jni_encoded(&mut out, args);
+    out
+}
+
+fn translate_body(
+    class: &ClassFile,
+    method: &Member,
+    native_name: &[u8],
+    native_desc: &[u8],
+    is_static: bool,
     start_pc: usize,
 ) -> Result<TranslatedFunction, String> {
-    let desc = class.member_desc(method)?.to_vec();
-    let md = parse_method_descriptor(&desc)?;
+    let md = parse_method_descriptor(native_desc)?;
     let code = parse_code_attr(class, method)?.ok_or_else(|| "no Code attribute".to_string())?;
     let all_insns = decode(&code.code)?;
     let start_idx = if start_pc == 0 {
@@ -80,10 +144,7 @@ fn translate_method_from(
     if insns.is_empty() {
         return Err("empty bytecode range".to_string());
     }
-    let is_static = method.access_flags & ACC_STATIC != 0;
-    let class_name = class.class_name()?.to_vec();
-    let hidden_desc = hidden_descriptor(&class_name, &desc, is_static)?;
-    parse_method_descriptor(&hidden_desc)?;
+    let symbol = jni_symbol(class.class_name()?, native_name, native_desc);
 
     let exc_state = insns.len() as u32;
     let fall_state = exc_state + 1;
@@ -124,12 +185,8 @@ fn translate_method_from(
         next: 0,
         b: String::new(),
     };
-    t.gen_function(insns, &code, hidden_name)?;
-    Ok(TranslatedFunction {
-        hidden_name: hidden_name.to_string(),
-        hidden_desc,
-        rust: t.b,
-    })
+    t.gen_function(insns, &code, &symbol)?;
+    Ok(TranslatedFunction { rust: t.b })
 }
 
 fn cstr_lit(bytes: &[u8]) -> String {
@@ -231,16 +288,14 @@ impl<'a> MethodTranslator<'a> {
         &mut self,
         insns: &[Insn],
         code: &crate::classfile::CodeInfo,
-        hidden_name: &str,
+        symbol: &str,
     ) -> Result<(), String> {
         let mut sig = String::from("env: *mut JniEnv, _clazz: jclass");
         let mut pidx = 0usize;
         let mut init = String::new();
         let mut slot = 0usize;
         if !self.is_static {
-            let _ = write!(sig, ", _p{}: jobject", pidx);
-            let _ = writeln!(init, "locals[{}] = V::R(_p{});", slot, pidx);
-            pidx += 1;
+            let _ = writeln!(init, "locals[{}] = V::R(_clazz);", slot);
             slot += 1;
         }
         for ty in &self.md.params {
@@ -264,8 +319,8 @@ impl<'a> MethodTranslator<'a> {
         };
         let _ = writeln!(
             self.b,
-            "#[no_mangle]\npub unsafe extern \"system\" fn Java_dev_j2n_Loader_{}({}){} {{",
-            hidden_name, sig, ret_decl
+            "#[no_mangle]\npub unsafe extern \"system\" fn {}({}){} {{",
+            symbol, sig, ret_decl
         );
         let _ = writeln!(
             self.b,

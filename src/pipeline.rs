@@ -1,11 +1,12 @@
 use crate::bytecode::{decode, Insn, InsnKind};
 use crate::classfile::{
-    build_loader_class, parse_code_attr, ClassFile, CodeInfo, ACC_ABSTRACT, ACC_NATIVE, ACC_STATIC,
+    build_loader_class, parse_code_attr, ClassFile, CodeInfo, Member, ACC_ABSTRACT,
+    ACC_INTERFACE, ACC_NATIVE, ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC,
 };
 use crate::descriptor::{hidden_descriptor, parse_method_descriptor};
 use crate::filter::MethodFilter;
 use crate::runtime_rs::RUNTIME;
-use crate::translate::{translate_constructor_from, translate_method};
+use crate::translate::{translate_constructor_body, translate_helper_body, translate_method};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
@@ -17,6 +18,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const LOADER_CLASS: &[u8] = include_bytes!("../assets/loader/dev/j2n/Loader.class");
+const LOADER_PLAIN_CLASS: &[u8] =
+    include_bytes!("../assets/loader-plain/dev/j2n/Loader.class");
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -135,11 +138,41 @@ fn constructor_split_pc(
     Ok(split)
 }
 
+fn unique_helper_name(cf: &ClassFile, base: &str) -> Result<String, String> {
+    let mut name = base.to_string();
+    let mut i = 0usize;
+    loop {
+        let mut taken = false;
+        for method in &cf.methods {
+            if cf.member_name(method)? == name.as_bytes() {
+                taken = true;
+                break;
+            }
+        }
+        if !taken {
+            return Ok(name);
+        }
+        i += 1;
+        name = format!("{}{}", base, i);
+    }
+}
+
+fn add_native_helper(cf: &mut ClassFile, name: &str, desc: &[u8]) {
+    let name_index = cf.add_utf8(name.as_bytes());
+    let descriptor_index = cf.add_utf8(desc);
+    cf.methods.push(Member {
+        access_flags: ACC_PRIVATE | ACC_STATIC | ACC_NATIVE | ACC_SYNTHETIC,
+        name_index,
+        descriptor_index,
+        attributes: Vec::new(),
+    });
+}
+
 fn constructor_bridge_code(
     cf: &mut ClassFile,
     original_code: &CodeInfo,
     split_pc: usize,
-    hidden_name: &[u8],
+    helper_name: &str,
     original_desc: &[u8],
     class_name: &[u8],
 ) -> Result<(Vec<u8>, u16, u16), String> {
@@ -147,16 +180,11 @@ fn constructor_bridge_code(
         return Err("constructor split is outside code".to_string());
     }
     let md = parse_method_descriptor(original_desc)?;
-    let hidden_desc = hidden_descriptor(class_name, original_desc, false)?;
-    let ensure_ref = cf.add_methodref(b"dev/j2n/Loader", b"ensure", b"()V");
-    let hidden_ref = cf.add_methodref(b"dev/j2n/Loader", hidden_name, &hidden_desc);
+    let helper_desc = hidden_descriptor(class_name, original_desc, false)?;
+    let helper_ref = cf.add_methodref(class_name, helper_name.as_bytes(), &helper_desc);
     let mut code = original_code.code[..split_pc].to_vec();
-    code.push(0xb8);
-    code.extend_from_slice(&ensure_ref.to_be_bytes());
-    let mut slot = 0usize;
-    code.push(0x19);
-    code.push(slot as u8);
-    slot += 1;
+    code.push(0x2a);
+    let mut slot = 1usize;
     for p in &md.params {
         if slot > 255 {
             return Err("too many parameters for constructor bridge".to_string());
@@ -166,7 +194,7 @@ fn constructor_bridge_code(
         slot += p.kind.width();
     }
     code.push(0xb8);
-    code.extend_from_slice(&hidden_ref.to_be_bytes());
+    code.extend_from_slice(&helper_ref.to_be_bytes());
     code.push(0xb1);
     let needed = 1 + md.param_width;
     let max_locals = (original_code.max_locals as usize).max(needed).max(1);
@@ -177,32 +205,66 @@ fn constructor_bridge_code(
     Ok((code, max_stack as u16, max_locals as u16))
 }
 
+fn clinit_bridge_code(
+    cf: &mut ClassFile,
+    helper_name: Option<&str>,
+    class_name: &[u8],
+    original_max_locals: u16,
+) -> Result<(Vec<u8>, u16, u16), String> {
+    let ensure_ref = cf.add_methodref(b"dev/j2n/Loader", b"ensure", b"()V");
+    let mut code = Vec::new();
+    code.push(0xb8);
+    code.extend_from_slice(&ensure_ref.to_be_bytes());
+    if let Some(name) = helper_name {
+        let helper_ref = cf.add_methodref(class_name, name.as_bytes(), b"()V");
+        code.push(0xb8);
+        code.extend_from_slice(&helper_ref.to_be_bytes());
+    }
+    code.push(0xb1);
+    Ok((code, 1, original_max_locals.max(1)))
+}
+
 fn process_class(
     cf: &mut ClassFile,
     filter: &MethodFilter,
-    hidden_methods: &mut Vec<(Vec<u8>, Vec<u8>)>,
     rust_functions: &mut Vec<String>,
 ) -> Result<ClassOutcome, String> {
+    let original_cf = cf.clone();
+    let rust_start = rust_functions.len();
     let class_name = cf.class_name()?.to_vec();
+    let is_interface = cf.access_flags & ACC_INTERFACE != 0;
     let n_methods = cf.methods.len();
-    let mut patches: Vec<(usize, String, Vec<u8>, bool, Option<usize>)> = Vec::new();
+    let ctor_helper = unique_helper_name(cf, "j2n$init")?;
+    let clinit_helper = unique_helper_name(cf, "j2n$clinit")?;
+    let mut ctor_helper_descs: Vec<Vec<u8>> = Vec::new();
     let mut converted = 0usize;
     let mut skipped = 0usize;
+    let mut clinit_idx = None;
 
     for idx in 0..n_methods {
-        let method = &cf.methods[idx];
+        let method = cf.methods[idx].clone();
         if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
             continue;
         }
-        let is_ctor = cf.member_name(method)? == b"<init>";
-        if !filter.should_convert(cf, method) {
+        let name = cf.member_name(&method)?.to_vec();
+        if name == b"<clinit>" {
+            if parse_code_attr(cf, &method)?.is_some() {
+                clinit_idx = Some(idx);
+            }
             continue;
         }
-        let original_code = match parse_code_attr(cf, method)? {
+        if !filter.should_convert(cf, &method) {
+            continue;
+        }
+        if is_interface {
+            skipped += 1;
+            continue;
+        }
+        let original_code = match parse_code_attr(cf, &method)? {
             Some(code) => code,
             None => continue,
         };
-        let split_pc = if is_ctor {
+        if name == b"<init>" {
             let insns = match decode(&original_code.code) {
                 Ok(insns) => insns,
                 Err(_) => {
@@ -210,79 +272,115 @@ fn process_class(
                     continue;
                 }
             };
-            match constructor_split_pc(cf, &original_code, &insns) {
-                Ok(split) => Some(split),
+            let split = match constructor_split_pc(cf, &original_code, &insns) {
+                Ok(split) => split,
                 Err(_) => {
                     skipped += 1;
                     continue;
                 }
+            };
+            match translate_constructor_body(cf, &method, &ctor_helper, split) {
+                Ok(func) => {
+                    rust_functions.push(func.rust);
+                    let desc = cf.member_desc(&method)?.to_vec();
+                    let (bridge, max_stack, max_locals) = constructor_bridge_code(
+                        cf,
+                        &original_code,
+                        split,
+                        &ctor_helper,
+                        &desc,
+                        &class_name,
+                    )?;
+                    let helper_desc = hidden_descriptor(&class_name, &desc, false)?;
+                    if !ctor_helper_descs.contains(&helper_desc) {
+                        ctor_helper_descs.push(helper_desc);
+                    }
+                    let ci = CodeInfo {
+                        max_stack,
+                        max_locals,
+                        code: bridge,
+                        exceptions: Vec::new(),
+                    };
+                    cf.set_method_code(idx, Some(&ci))?;
+                    converted += 1;
+                }
+                Err(_) => skipped += 1,
             }
         } else {
-            None
-        };
-        let desc = cf.member_desc(method)?.to_vec();
-        let is_static = method.access_flags & ACC_STATIC != 0;
-        let hidden_name = format!("m{}", hidden_methods.len());
-        let result = match split_pc {
-            Some(split) => translate_constructor_from(cf, method, &hidden_name, split),
-            None => translate_method(cf, method, &hidden_name),
-        };
-        match result {
-            Ok(func) => {
-                hidden_methods.push((
-                    func.hidden_name.as_bytes().to_vec(),
-                    func.hidden_desc.clone(),
-                ));
-                rust_functions.push(func.rust);
-                patches.push((idx, hidden_name, desc, is_static, split_pc));
-                converted += 1;
-            }
-            Err(_) => {
-                skipped += 1;
+            match translate_method(cf, &method) {
+                Ok(func) => {
+                    rust_functions.push(func.rust);
+                    cf.methods[idx].access_flags |= ACC_NATIVE;
+                    cf.set_method_code(idx, None)?;
+                    converted += 1;
+                }
+                Err(_) => skipped += 1,
             }
         }
     }
 
-    for (idx, hidden_name, desc, is_static, split_pc) in &patches {
-        let original_code = parse_code_attr(cf, &cf.methods[*idx])?
-            .ok_or_else(|| "missing code during patch".to_string())?;
-        let (bridge, max_stack, max_locals) = if let Some(split) = split_pc {
-            constructor_bridge_code(
-                cf,
-                &original_code,
-                *split,
-                hidden_name.as_bytes(),
-                desc,
-                &class_name,
-            )?
-        } else {
-            let md = parse_method_descriptor(desc)?;
-            let receiver_slots = if *is_static { 0usize } else { 1usize };
-            let needed = receiver_slots + md.param_width;
-            let max_locals = (original_code.max_locals as usize).max(needed).max(1);
-            let max_stack = needed.max(md.ret.kind.width()).max(1);
-            if max_locals > u16::MAX as usize || max_stack > u16::MAX as usize {
-                return Err("method requires too many locals or stack slots".to_string());
+    if converted > 0 {
+        let mut clinit_helper_needed = false;
+        if let Some(idx) = clinit_idx {
+            let method = cf.methods[idx].clone();
+            let original_code = parse_code_attr(cf, &method)?
+                .ok_or_else(|| "missing class initializer code".to_string())?;
+            match translate_helper_body(cf, &method, &clinit_helper, b"()V") {
+                Ok(func) => {
+                    rust_functions.push(func.rust);
+                    let (bridge, max_stack, max_locals) = clinit_bridge_code(
+                        cf,
+                        Some(&clinit_helper),
+                        &class_name,
+                        original_code.max_locals,
+                    )?;
+                    let ci = CodeInfo {
+                        max_stack,
+                        max_locals,
+                        code: bridge,
+                        exceptions: Vec::new(),
+                    };
+                    cf.set_method_code(idx, Some(&ci))?;
+                    clinit_helper_needed = true;
+                    converted += 1;
+                }
+                Err(_) => {
+                    *cf = original_cf;
+                    rust_functions.truncate(rust_start);
+                    return Ok(ClassOutcome {
+                        changed: false,
+                        converted: 0,
+                        skipped: skipped + converted,
+                    });
+                }
             }
-            let (bridge, _) = crate::classfile::bridge_code(
-                cf,
-                b"dev/j2n/Loader",
-                hidden_name.as_bytes(),
-                desc,
-                *is_static,
-                &class_name,
-                b"dev/j2n/Loader",
-                "ensure",
-            )?;
-            (bridge, max_stack as u16, max_locals as u16)
-        };
-        let ci = CodeInfo {
-            max_stack,
-            max_locals,
-            code: bridge,
-            exceptions: Vec::new(),
-        };
-        cf.set_method_code(*idx, Some(&ci))?;
+        } else {
+            let (bridge, max_stack, max_locals) =
+                clinit_bridge_code(cf, None, &class_name, 0)?;
+            let ci = CodeInfo {
+                max_stack,
+                max_locals,
+                code: bridge,
+                exceptions: Vec::new(),
+            };
+            let name_index = cf.add_utf8(b"<clinit>");
+            let descriptor_index = cf.add_utf8(b"()V");
+            cf.methods.push(Member {
+                access_flags: ACC_STATIC,
+                name_index,
+                descriptor_index,
+                attributes: Vec::new(),
+            });
+            let idx = cf.methods.len() - 1;
+            cf.set_method_code(idx, Some(&ci))?;
+        }
+
+        for desc in &ctor_helper_descs {
+            add_native_helper(cf, &ctor_helper, desc);
+        }
+        if clinit_helper_needed {
+            add_native_helper(cf, &clinit_helper, b"()V");
+        }
     }
 
     Ok(ClassOutcome {
@@ -290,15 +388,6 @@ fn process_class(
         converted,
         skipped,
     })
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
 }
 
 fn host_info(host: &str) -> Result<(String, String, String), String> {
@@ -486,7 +575,6 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     let mut archive = ZipArchive::new(input_file)
         .map_err(|e| format!("failed to open jar: {}", e))?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
-    let mut hidden_methods: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut rust_functions: Vec<String> = Vec::new();
     let mut converted_methods = 0usize;
     let mut skipped_methods = 0usize;
@@ -527,12 +615,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         {
             total_classes += 1;
             if let Ok(mut cf) = ClassFile::parse(&data) {
-                let outcome = process_class(
-                    &mut cf,
-                    &filter,
-                    &mut hidden_methods,
-                    &mut rust_functions,
-                )?;
+                let outcome = process_class(&mut cf, &filter, &mut rust_functions)?;
                 converted_methods += outcome.converted;
                 skipped_methods += outcome.skipped;
                 if outcome.changed {
@@ -549,7 +632,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         total_classes, converted_methods, converted_classes, skipped_methods
     ));
 
-    if hidden_methods.is_empty() {
+    if converted_methods == 0 {
         log("No methods were converted; writing unchanged jar");
         write_jar(&output_jar, &entries, &[])?;
         return Ok(RunResult {
@@ -657,12 +740,10 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mut config = String::new();
     let mut extra: Vec<(String, Vec<u8>)> = Vec::new();
     let mut native_lib_out: Option<PathBuf> = None;
 
-    if let Some(pn) = plain_name {
-        config.push_str(&format!("plain={}\n", pn));
+    let loader = if let Some(pn) = plain_name {
         let plain_file = if os_name == "windows" {
             format!("{}.{}", pn, ext)
         } else {
@@ -672,8 +753,8 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         fs::copy(&lib_path, &dest)
             .map_err(|e| format!("failed to copy native library to {}: {}", dest.display(), e))?;
         native_lib_out = Some(dest);
+        build_loader_class(LOADER_PLAIN_CLASS, &[(b"__J2N_LIB_NAME__", pn.as_bytes())])?
     } else {
-        let hash = format!("{:016x}", fnv1a(&lib_bytes));
         let dir = opts
             .custom_lib_dir
             .as_deref()
@@ -682,14 +763,16 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "native0".to_string());
         let lib_entry = format!("{}/{}", dir, lib_name);
-        config.push_str(&format!(
-            "file={}\nname={}\nhash={}\n",
-            lib_entry, lib_name, hash
-        ));
-        extra.push((lib_entry, lib_bytes));
-    }
-    extra.push(("dev/j2n/loader.properties".to_string(), config.into_bytes()));
-    let loader = build_loader_class(LOADER_CLASS, &hidden_methods)?;
+        let suffix = format!(".{}", ext);
+        extra.push((lib_entry.clone(), lib_bytes));
+        build_loader_class(
+            LOADER_CLASS,
+            &[
+                (b"__J2N_LIB_ENTRY__", lib_entry.as_bytes()),
+                (b"__J2N_LIB_SUFFIX__", suffix.as_bytes()),
+            ],
+        )?
+    };
     extra.push(("dev/j2n/Loader.class".to_string(), loader));
 
     write_jar(&output_jar, &entries, &extra)?;
