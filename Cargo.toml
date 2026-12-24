@@ -3,7 +3,7 @@ name = "j2n"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Java bytecode to native JNI compiler"
+description = "Java bytecode to native JNI compiler :3"
 repository = "https://github.com/slate213/j2n"
 
 [[bin]]
