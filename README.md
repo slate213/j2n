@@ -15,12 +15,16 @@ j2n transforms compiled Java `.jar` archives into native JNI code and shared lib
 - [x] Cross-platform compilation (target follows the selected `rustc` host triple)
 - [x] Whitelist, blacklist and annotation-based method filtering
 - [x] Modular jar support (`module-info.class` includes the minimal loader package)
-- [x] GUI (`--gui`, enabled by default) with file/folder pickers, drag-and-drop, and CLI parity in a single binary
+- [x] GUI (`--gui`, always included) with file/folder pickers, drag-and-drop, dependency installation, and CLI parity in a single binary
+- [x] Automatic `dev.j2n.Loader` class generation (no external loader assets)
+- [x] Dependency check and installer (`j2n install-deps` or the GUI button)
+- [x] Native library compilation cache for fast repeated conversions
 
 ## Usage
 
 ```text
 j2n [OPTIONS] <jarFile> <outputDirectory>
+j2n install-deps
 j2n --gui [OPTIONS]
 ```
 
@@ -37,6 +41,7 @@ j2n --gui [OPTIONS]
 | `-p, --platform <PLATFORM>` | Target platform: `hotspot` (default) or `std_java` (case-insensitive) |
 | `-l, --libraries <DIR>` | Accepted for `native-obfuscator` compatibility; ignored (j2n converts only the input jar) |
 | `--gui` | Launch the graphical interface |
+| `--install-deps` | Check/install Rust and native linker dependencies (same as `j2n install-deps`) |
 | `-h, --help` | Show help |
 | `-V, --version` | Show version |
 
@@ -54,15 +59,15 @@ com/example/*#get**
 ## How It Works
 
 1. Each class is parsed and eligible methods, including constructors, are translated to Rust code using raw JNI FFI.
-2. Converted normal methods become direct `native` methods on their original class, exported under their JNI long symbol names, with no per-method bridge bytecode. Converted constructors keep only their `super`/`this` prologue and then call one private static native helper per converted constructor shape. Each converted class gets a `<clinit>` that calls `dev.j2n.Loader.ensure()` and, when needed, a static native helper for the original class initializer.
+2. Converted normal methods become direct `native` methods on their original class, exported under their JNI long symbol names, with no per-method bridge bytecode. Converted constructors keep only their `super`/`this` prologue and then call one private static native helper per converted constructor shape. Eligible instance and static fields are moved into native storage. Each converted class gets a `<clinit>` that calls `dev.j2n.Loader.ensure()` and, when needed, a static native helper for the original class initializer; static initialization is guarded in Rust with parent-chain ordering and reentrancy protection.
 3. The generated Rust source and a small JNI runtime are compiled with `rustc --crate-type=cdylib`.
-4. The native library and a minimal `dev.j2n.Loader` class are added to the output jar. The loader has no generated native method table and no properties file.
-5. At runtime the loader extracts the library to a unique temporary file and calls `System.load` (or uses `System.loadLibrary` in plain mode). If a jar is loaded by multiple classloaders, each loader initialization extracts its own unique temporary file so every classloader gets its own native library instance.
+4. The native library and a minimal `dev.j2n.Loader` class generated at runtime are added to the output jar. The loader has no generated native method table and no properties file. Compiled native libraries are cached in the system temp directory keyed by the generated source, compiler version, and flags, so repeated conversions of the same jar skip `rustc`.
+5. At runtime the loader extracts the library to a unique temporary file and calls `System.load` (or uses `System.loadLibrary` in plain mode). Every converted class calls `dev.j2n.Loader.ensure()` from its own `<clinit>`, so jars loaded through isolated `URLClassLoader`s (including `JarRsrcLoader` with a `null` or platform parent) register the native library in that loader. Each loader initialization extracts its own unique temporary file so every classloader gets its own native library instance.
 
 ### Requirements
 
-- `j2n` itself is a single binary.
-- At runtime, converting jars needs `rustc` and a working native linker for that toolchain.
+- `j2n` itself is a single binary with the GUI always compiled in.
+- At runtime, converting jars needs `rustc` and a working native linker for that toolchain. Run `j2n install-deps` (or click **Install dependencies** in the GUI) to check for missing dependencies and install Rust via `rustup` and a native linker (MinGW, MSVC Build Tools, or a system C compiler).
 - On Windows, if the selected `rustc` is the MSVC toolchain and `link.exe` is unavailable, install the Visual Studio C++ Build Tools or use a GNU Rust toolchain via `--rustc`, `J2N_RUSTC` (process or Windows user environment), or the GUI. For `windows-gnu` hosts, `j2n` automatically adds common MinGW `bin` directories (including Scoop and MSYS2) to `PATH` when `gcc` is not already available.
 - Generated source is available with `--keep-sources` for debugging or manual compilation.
 
@@ -72,7 +77,9 @@ com/example/*#get**
 - `META-INF/versions/` classes and signature files are not patched (`META-INF/*.SF`, `*.DSA`, `*.RSA`, `*.EC` are removed).
 - Methods containing `invokedynamic` (for example Java 9+ string concatenation or lambdas) or `jsr`/`ret` are left as JVM bytecode.
 - Interface default and static methods are left as JVM bytecode because the JVM does not permit `native` interface methods.
-- Constructors are converted when their `super`/`this` call can be split from the rest of the body. Constructors that allocate objects, branch across, or store locals before that call fall back to bytecode.
+- Constructors are converted when their `super`/`this` call can be split from the rest of the body. Constructors that allocate objects, branch across, or store locals before that call fall back to bytecode. The JVM forbids native `<init>` and `<clinit>`, so native bodies run through private static helpers.
+- Fields are moved to native storage only when they are not referenced by retained bytecode or by unconverted classes. Reflection, serialization, and external Java bytecode accessing a moved field directly are not supported.
+- On Java 24+ pass `--enable-native-access=ALL-UNNAMED` to silence the `System::load` warning.
 
 ## Built With
 
@@ -81,7 +88,7 @@ com/example/*#get**
 | **Rust** | Core implementation and generated native library |
 | **JNI** | Java Native Interface |
 | **Java Bytecode** | Input format |
-| **egui / eframe** | Optional GUI |
+| **egui / eframe** | GUI |
 | **rfd** | Native file/folder dialogs for the GUI |
 
 ## Project Status
@@ -93,16 +100,10 @@ com/example/*#get**
 
 ## Development
 
-Build with the default feature set (includes GUI):
+Build (the GUI is always included):
 
 ```sh
 cargo build --release
-```
-
-Build CLI only:
-
-```sh
-cargo build --release --no-default-features
 ```
 
 ## License

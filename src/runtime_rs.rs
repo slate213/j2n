@@ -2,7 +2,7 @@ pub const RUNTIME: &str = r##"
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 pub type jboolean = u8;
 pub type jbyte = i8;
@@ -86,7 +86,9 @@ const F_ThrowNew: usize = 14;
 const F_ExceptionOccurred: usize = 15;
 const F_ExceptionClear: usize = 17;
 const F_NewGlobalRef: usize = 21;
+const F_DeleteGlobalRef: usize = 22;
 const F_DeleteLocalRef: usize = 23;
+const F_NewLocalRef: usize = 25;
 const F_IsSameObject: usize = 24;
 const F_AllocObject: usize = 27;
 const F_IsInstanceOf: usize = 32;
@@ -155,6 +157,8 @@ const F_SetFloatArrayRegion: usize = 213;
 const F_SetDoubleArrayRegion: usize = 214;
 const F_MonitorEnter: usize = 217;
 const F_MonitorExit: usize = 218;
+const F_NewWeakGlobalRef: usize = 226;
+const F_DeleteWeakGlobalRef: usize = 227;
 const F_ExceptionCheck: usize = 228;
 
 const F_GetBooleanField: usize = 96;
@@ -366,6 +370,30 @@ unsafe fn delete_local_ref(env: *mut JniEnv, obj: jobject) {
     type F = unsafe extern "system" fn(*mut JniEnv, jobject);
     let f = jni_fn!(env, F_DeleteLocalRef, F);
     f(env, obj);
+}
+
+unsafe fn delete_global_ref(env: *mut JniEnv, obj: jobject) {
+    type F = unsafe extern "system" fn(*mut JniEnv, jobject);
+    let f = jni_fn!(env, F_DeleteGlobalRef, F);
+    f(env, obj);
+}
+
+unsafe fn new_weak_global_ref(env: *mut JniEnv, obj: jobject) -> jobject {
+    type F = unsafe extern "system" fn(*mut JniEnv, jobject) -> jobject;
+    let f = jni_fn!(env, F_NewWeakGlobalRef, F);
+    f(env, obj)
+}
+
+unsafe fn delete_weak_global_ref(env: *mut JniEnv, obj: jobject) {
+    type F = unsafe extern "system" fn(*mut JniEnv, jobject);
+    let f = jni_fn!(env, F_DeleteWeakGlobalRef, F);
+    f(env, obj);
+}
+
+unsafe fn new_local_ref(env: *mut JniEnv, obj: jobject) -> jobject {
+    type F = unsafe extern "system" fn(*mut JniEnv, jobject) -> jobject;
+    let f = jni_fn!(env, F_NewLocalRef, F);
+    f(env, obj)
 }
 
 unsafe fn intern_string(env: *mut JniEnv, utf_nul: &[u8]) -> jobject {
@@ -611,7 +639,141 @@ unsafe fn field_set_raw(env: *mut JniEnv, target: jobject, fid: jfieldID, kind: 
     }
 }
 
+const MOVED_FIELDS: &[(&[u8], &[u8], &[u8])] = &[];
+
+unsafe fn clinit_dispatch(_env: *mut JniEnv, _owner: &[u8], _cls: jclass) {}
+
+#[derive(Clone)]
+enum StoredV {
+    I(i32),
+    J(i64),
+    F(f32),
+    D(f64),
+    R(usize),
+}
+
+struct FieldBucket {
+    owner: usize,
+    cells: HashMap<Vec<u8>, StoredV>,
+}
+
+static FIELD_STORE: OnceLock<Mutex<Vec<FieldBucket>>> = OnceLock::new();
+
+#[inline] fn trim_nul(b: &[u8]) -> &[u8] {
+    if b.last() == Some(&0) { &b[..b.len() - 1] } else { b }
+}
+
+fn field_key(owner: &[u8], name: &[u8], sig: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(owner.len() + name.len() + sig.len() + 2);
+    k.extend_from_slice(owner);
+    k.push(0);
+    k.extend_from_slice(name);
+    k.push(0);
+    k.extend_from_slice(sig);
+    k
+}
+
+#[inline] fn default_v(kind: Kind) -> V {
+    match kind {
+        Kind::Long => V::L(0),
+        Kind::Float => V::F(0.0),
+        Kind::Double => V::D(0.0),
+        Kind::Ref => V::R(null_mut()),
+        _ => V::I(0),
+    }
+}
+
+unsafe fn moved_field(owner: &[u8], name: &[u8], sig: &[u8]) -> bool {
+    MOVED_FIELDS
+        .binary_search(&(trim_nul(owner), trim_nul(name), trim_nul(sig)))
+        .is_ok()
+}
+
+unsafe fn field_store_cleanup(env: *mut JniEnv, shard: &mut Vec<FieldBucket>) {
+    shard.retain(|b| {
+        let weak = b.owner as jobject;
+        if is_same_object(env, weak, null_mut()) {
+            for v in b.cells.values() {
+                if let StoredV::R(r) = v {
+                    if *r != 0 {
+                        delete_global_ref(env, *r as jobject);
+                    }
+                }
+            }
+            delete_weak_global_ref(env, weak);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+unsafe fn field_store_get(env: *mut JniEnv, owner: jobject, key: &[u8], kind: Kind) -> V {
+    if owner.is_null() {
+        return default_v(kind);
+    }
+    let store = FIELD_STORE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    field_store_cleanup(env, &mut guard);
+    if let Some(bucket) = guard.iter().find(|b| is_same_object(env, b.owner as jobject, owner)) {
+        if let Some(cell) = bucket.cells.get(key) {
+            return match cell {
+                StoredV::I(x) => V::I(*x),
+                StoredV::J(x) => V::L(*x),
+                StoredV::F(x) => V::F(*x),
+                StoredV::D(x) => V::D(*x),
+                StoredV::R(r) => V::R(if *r == 0 { null_mut() } else { new_local_ref(env, *r as jobject) }),
+            };
+        }
+    }
+    default_v(kind)
+}
+
+unsafe fn field_store_put(env: *mut JniEnv, owner: jobject, key: &[u8], kind: Kind, value: V) {
+    if owner.is_null() {
+        return;
+    }
+    let stored = match kind {
+        Kind::Long => StoredV::J(vl(value)),
+        Kind::Float => StoredV::F(vf(value)),
+        Kind::Double => StoredV::D(vd(value)),
+        Kind::Ref => {
+            let r = vr(value);
+            StoredV::R(if r.is_null() { 0 } else { new_global_ref(env, r) as usize })
+        }
+        _ => StoredV::I(vi(value)),
+    };
+    let store = FIELD_STORE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    field_store_cleanup(env, &mut guard);
+    let pos = if let Some(i) = guard.iter().position(|b| is_same_object(env, b.owner as jobject, owner)) {
+        i
+    } else {
+        let weak = new_weak_global_ref(env, owner);
+        if weak.is_null() {
+            if let StoredV::R(r) = stored {
+                if r != 0 {
+                    delete_global_ref(env, r as jobject);
+                }
+            }
+            return;
+        }
+        guard.push(FieldBucket { owner: weak as usize, cells: HashMap::new() });
+        guard.len() - 1
+    };
+    if let Some(old) = guard[pos].cells.insert(key.to_vec(), stored) {
+        if let StoredV::R(r) = old {
+            if r != 0 {
+                delete_global_ref(env, r as jobject);
+            }
+        }
+    }
+}
+
 unsafe fn jni_get_field(env: *mut JniEnv, obj: jobject, cls_name: &[u8], name: &[u8], sig: &[u8], kind: Kind) -> V {
+    if moved_field(cls_name, name, sig) {
+        return field_store_get(env, obj, &field_key(trim_nul(cls_name), trim_nul(name), trim_nul(sig)), kind);
+    }
     let cls = find_class(env, cls_name);
     if cls.is_null() {
         return V::I(0);
@@ -624,6 +786,10 @@ unsafe fn jni_get_field(env: *mut JniEnv, obj: jobject, cls_name: &[u8], name: &
 }
 
 unsafe fn jni_put_field(env: *mut JniEnv, obj: jobject, cls_name: &[u8], name: &[u8], sig: &[u8], kind: Kind, value: V) {
+    if moved_field(cls_name, name, sig) {
+        field_store_put(env, obj, &field_key(trim_nul(cls_name), trim_nul(name), trim_nul(sig)), kind, value);
+        return;
+    }
     let cls = find_class(env, cls_name);
     if cls.is_null() {
         return;
@@ -636,10 +802,21 @@ unsafe fn jni_put_field(env: *mut JniEnv, obj: jobject, cls_name: &[u8], name: &
 }
 
 unsafe fn jni_get_static(env: *mut JniEnv, cls_name: &[u8], name: &[u8], sig: &[u8], kind: Kind) -> V {
+    if moved_field(cls_name, name, sig) {
+        let cls = find_class_raw(env, cls_name);
+        if cls.is_null() {
+            return default_v(kind);
+        }
+        clinit_dispatch(env, trim_nul(cls_name), cls);
+        let r = field_store_get(env, cls, &field_key(trim_nul(cls_name), trim_nul(name), trim_nul(sig)), kind);
+        delete_local_ref(env, cls);
+        return r;
+    }
     let cls = find_class(env, cls_name);
     if cls.is_null() {
         return V::I(0);
     }
+    clinit_dispatch(env, trim_nul(cls_name), cls);
     let fid = get_static_field_id(env, cls, name, sig);
     if fid.is_null() {
         return V::I(0);
@@ -648,10 +825,21 @@ unsafe fn jni_get_static(env: *mut JniEnv, cls_name: &[u8], name: &[u8], sig: &[
 }
 
 unsafe fn jni_put_static(env: *mut JniEnv, cls_name: &[u8], name: &[u8], sig: &[u8], kind: Kind, value: V) {
+    if moved_field(cls_name, name, sig) {
+        let cls = find_class_raw(env, cls_name);
+        if cls.is_null() {
+            return;
+        }
+        clinit_dispatch(env, trim_nul(cls_name), cls);
+        field_store_put(env, cls, &field_key(trim_nul(cls_name), trim_nul(name), trim_nul(sig)), kind, value);
+        delete_local_ref(env, cls);
+        return;
+    }
     let cls = find_class(env, cls_name);
     if cls.is_null() {
         return;
     }
+    clinit_dispatch(env, trim_nul(cls_name), cls);
     let fid = get_static_field_id(env, cls, name, sig);
     if fid.is_null() {
         return;

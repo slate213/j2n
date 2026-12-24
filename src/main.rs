@@ -1,10 +1,11 @@
 mod bytecode;
 mod classfile;
 mod cli;
+mod deps;
 mod descriptor;
 mod filter;
-#[cfg(feature = "gui")]
 mod gui;
+mod loader;
 mod pipeline;
 mod runtime_rs;
 mod translate;
@@ -21,8 +22,23 @@ fn main() {
     match action {
         cli::CliAction::Help => print!("{}", cli::HELP_TEXT),
         cli::CliAction::Version => println!("j2n {}", env!("CARGO_PKG_VERSION")),
+        cli::CliAction::InstallDeps => {
+            use std::io::Write;
+            let mut log = |line: &str| {
+                println!("{}", line);
+                let _ = std::io::stdout().flush();
+            };
+            if let Err(e) = deps::install(None, &mut log) {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            }
+        }
         cli::CliAction::Run(opts) => {
-            let mut log = |line: &str| println!("{}", line);
+            use std::io::Write;
+            let mut log = |line: &str| {
+                println!("{}", line);
+                let _ = std::io::stdout().flush();
+            };
             match pipeline::run(&opts, &mut log) {
                 Ok(res) => {
                     log(&format!(
@@ -42,18 +58,9 @@ fn main() {
             }
         }
         cli::CliAction::Gui(prefill) => {
-            #[cfg(feature = "gui")]
-            {
-                if let Err(e) = gui::launch(prefill) {
-                    eprintln!("error: {}", e);
-                    std::process::exit(1);
-                }
-            }
-            #[cfg(not(feature = "gui"))]
-            {
-                let _ = prefill;
-                eprintln!("error: this build of j2n was compiled without GUI support");
-                std::process::exit(2);
+            if let Err(e) = gui::launch(prefill) {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
             }
         }
     }

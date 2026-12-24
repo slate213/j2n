@@ -1,3 +1,4 @@
+use crate::deps;
 use crate::pipeline::{self, Options, RunResult};
 use eframe::egui;
 use rfd::FileDialog;
@@ -19,6 +20,22 @@ fn cmd_err(line: &str) {
 enum Msg {
     Log(String),
     Done(Result<RunResult, String>),
+    DepsDone(InstallTarget, Result<(), String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallTarget {
+    Rustc,
+    Linker,
+}
+
+impl InstallTarget {
+    fn label(self) -> &'static str {
+        match self {
+            InstallTarget::Rustc => "Rust toolchain",
+            InstallTarget::Linker => "Native linker",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +103,47 @@ fn path_row(
     picked
 }
 
+fn dep_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    status: &str,
+    ready: bool,
+    button_enabled: bool,
+    installing: bool,
+    tooltip: &str,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.add_sized([128.0, 20.0], egui::Label::new(label));
+        let button_width = 84.0;
+        let spacing = 8.0;
+        let edit_width = (ui.available_width() - button_width - spacing).max(100.0);
+        let mut text = status.to_string();
+        let color = if ready {
+            egui::Color32::from_rgb(60, 170, 80)
+        } else {
+            egui::Color32::from_rgb(200, 145, 55)
+        };
+        let response = ui.add_enabled(
+            false,
+            egui::TextEdit::singleline(&mut text)
+                .desired_width(edit_width)
+                .text_color(color),
+        );
+        response.on_hover_text(status);
+        let button_text = if installing { "Installing" } else { "Install" };
+        let button = egui::Button::new(button_text).min_size(egui::vec2(84.0, 20.0));
+        if ui
+            .add_enabled(button_enabled && !installing, button)
+            .on_hover_text(tooltip)
+            .clicked()
+        {
+            clicked = true;
+        }
+    });
+    clicked
+}
+
 pub struct App {
     jar: String,
     output: String,
@@ -99,6 +157,9 @@ pub struct App {
     logs: Vec<String>,
     result: Option<Result<RunResult, String>>,
     running: bool,
+    deps_status: Option<deps::DependencyStatus>,
+    deps_message: Option<(bool, String)>,
+    deps_running: Option<InstallTarget>,
     rx: Option<Receiver<Msg>>,
 }
 
@@ -117,6 +178,9 @@ impl App {
             logs: Vec::new(),
             result: None,
             running: false,
+            deps_status: None,
+            deps_message: None,
+            deps_running: None,
             rx: None,
         };
         if let Some(o) = prefill {
@@ -136,7 +200,13 @@ impl App {
                 app.rustc = p.to_string_lossy().into_owned();
             }
         }
+        app.refresh_deps_status();
         app
+    }
+
+    fn refresh_deps_status(&mut self) {
+        let explicit = Self::opt_path(&self.rustc);
+        self.deps_status = Some(deps::status(explicit.as_deref()));
     }
 
     fn opt_path(s: &str) -> Option<PathBuf> {
@@ -174,7 +244,7 @@ impl App {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        if self.running {
+        if self.running || self.deps_running.is_some() {
             return;
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -202,6 +272,9 @@ impl App {
     }
 
     fn start(&mut self) {
+        if self.running || self.deps_running.is_some() {
+            return;
+        }
         let jar = match Self::opt_path(&self.jar) {
             Some(jar) => jar,
             None => {
@@ -235,6 +308,7 @@ impl App {
         self.rx = Some(rx);
         self.logs.clear();
         self.result = None;
+        self.deps_message = None;
         self.running = true;
         cmd_out(&format!(
             "starting conversion: {} -> {}",
@@ -261,6 +335,35 @@ impl App {
         });
     }
 
+    fn start_install_deps(&mut self, target: InstallTarget) {
+        if self.running || self.deps_running.is_some() {
+            return;
+        }
+        let explicit = Self::opt_path(&self.rustc);
+        self.refresh_deps_status();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.logs.clear();
+        self.result = None;
+        self.deps_message = None;
+        self.deps_running = Some(target);
+        cmd_out(&format!("installing {}...", target.label().to_ascii_lowercase()));
+        thread::spawn(move || {
+            let mut log = |line: &str| {
+                cmd_out(line);
+                let _ = tx.send(Msg::Log(line.to_string()));
+            };
+            let res = match target {
+                InstallTarget::Rustc => deps::install_rustc(explicit.as_deref(), &mut log),
+                InstallTarget::Linker => deps::install_linker(explicit.as_deref(), &mut log),
+            };
+            if let Err(e) = &res {
+                cmd_err(&format!("error: {}", e));
+            }
+            let _ = tx.send(Msg::DepsDone(target, res));
+        });
+    }
+
     fn poll(&mut self) -> bool {
         let mut got = false;
         loop {
@@ -276,6 +379,25 @@ impl App {
                     self.running = false;
                     self.rx = None;
                 }
+                Msg::DepsDone(target, r) => {
+                    let bare_rustc = Self::opt_path(&self.rustc).map_or(false, |p| {
+                        !p.is_absolute() && p.components().count() == 1
+                    });
+                    if matches!(r, Ok(())) && bare_rustc {
+                        if let Some(path) = deps::status(None).rustc {
+                            if path.is_absolute() {
+                                self.rustc = path.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                    self.deps_message = Some(match &r {
+                        Ok(()) => (true, format!("{} is ready.", target.label())),
+                        Err(e) => (false, format!("{}: {}", target.label(), e)),
+                    });
+                    self.deps_running = None;
+                    self.rx = None;
+                    self.refresh_deps_status();
+                }
             }
         }
         got
@@ -288,7 +410,7 @@ impl eframe::App for App {
         if self.poll() {
             ctx.request_repaint();
         }
-        if self.running {
+        if self.running || self.deps_running.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.handle_dropped_files(&ctx);
@@ -300,14 +422,10 @@ impl eframe::App for App {
                 ui.heading("j2n");
                 ui.label(egui::RichText::new("Java bytecode to native JNI").weak());
             });
-            ui.label(
-                egui::RichText::new("Drop a .jar file or an output folder anywhere in the window.")
-                    .weak(),
-            );
             ui.add_space(4.0);
             ui.separator();
 
-            let enabled = !self.running;
+            let enabled = !self.running && self.deps_running.is_none();
 
             ui.add_space(2.0);
             ui.strong("Paths");
@@ -380,7 +498,7 @@ impl eframe::App for App {
                 PickKind::None,
                 "Use System.loadLibrary(NAME) and copy the native library to the output directory",
             );
-            path_row(
+            if let Some(path) = path_row(
                 ui,
                 "rustc path",
                 &mut self.rustc,
@@ -388,7 +506,82 @@ impl eframe::App for App {
                 enabled,
                 PickKind::File,
                 "Rust compiler to use (defaults to $J2N_RUSTC or rustc)",
-            );
+            ) {
+                self.rustc = path.to_string_lossy().into_owned();
+                self.refresh_deps_status();
+            }
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.strong("Dependencies");
+            let (rustc_status, rustc_ready, linker_status, linker_ready) = match &self.deps_status {
+                Some(status) => {
+                    let rustc_status = match (&status.rustc, &status.host) {
+                        (Some(path), Some(host)) => format!("{} ({})", path.display(), host),
+                        (Some(path), None) => path.display().to_string(),
+                        _ => "rustc not found".to_string(),
+                    };
+                    let linker_status = status.linker.clone().unwrap_or_else(|| {
+                        if status.rustc.is_some() {
+                            "native linker not found".to_string()
+                        } else {
+                            "install rustc first".to_string()
+                        }
+                    });
+                    (
+                        rustc_status,
+                        status.rustc.is_some(),
+                        linker_status,
+                        status.linker.is_some(),
+                    )
+                }
+                None => (
+                    "Checking...".to_string(),
+                    false,
+                    "Checking...".to_string(),
+                    false,
+                ),
+            };
+            if dep_row(
+                ui,
+                "Rustc",
+                &rustc_status,
+                rustc_ready,
+                enabled && !rustc_ready,
+                self.deps_running == Some(InstallTarget::Rustc),
+                if rustc_ready {
+                    "Rust toolchain is already installed"
+                } else {
+                    "Install rustc with rustup"
+                },
+            ) {
+                self.start_install_deps(InstallTarget::Rustc);
+            }
+            if dep_row(
+                ui,
+                "Native linker",
+                &linker_status,
+                linker_ready,
+                enabled && rustc_ready && !linker_ready,
+                self.deps_running == Some(InstallTarget::Linker),
+                if linker_ready {
+                    "Native linker is already installed"
+                } else if rustc_ready {
+                    "Install the linker/build tools needed by rustc (MinGW, MSVC Build Tools, or system cc)"
+                } else {
+                    "Install rustc first so j2n can choose the matching linker"
+                },
+            ) {
+                self.start_install_deps(InstallTarget::Linker);
+            }
+            if let Some((ok, message)) = &self.deps_message {
+                if *ok {
+                    ui.colored_label(egui::Color32::from_rgb(60, 170, 80), message);
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(220, 70, 70), message);
+                }
+            }
 
             ui.add_space(6.0);
             ui.separator();
@@ -401,7 +594,8 @@ impl eframe::App for App {
                 }
                 if self.running {
                     ui.spinner();
-                    ui.label("Running...");
+                    let task = self.logs.last().map(String::as_str).unwrap_or("Running...");
+                    ui.label(task);
                 }
             });
 

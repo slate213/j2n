@@ -23,11 +23,13 @@ pub struct MethodTranslator<'a> {
     pc: usize,
     next: u32,
     b: String,
+    clinit_guard: Option<String>,
 }
 
 pub fn translate_method(
     class: &ClassFile,
     method: &Member,
+    clinit_guard: Option<&str>,
 ) -> Result<TranslatedFunction, String> {
     if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
         return Err("abstract or native".to_string());
@@ -39,7 +41,7 @@ pub fn translate_method(
     let name = mname.to_vec();
     let desc = class.member_desc(method)?.to_vec();
     let is_static = method.access_flags & ACC_STATIC != 0;
-    translate_body(class, method, &name, &desc, is_static, 0)
+    translate_body(class, method, &name, &desc, is_static, 0, clinit_guard)
 }
 
 pub fn translate_constructor_body(
@@ -47,6 +49,7 @@ pub fn translate_constructor_body(
     method: &Member,
     helper_name: &str,
     start_pc: usize,
+    clinit_guard: Option<&str>,
 ) -> Result<TranslatedFunction, String> {
     if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
         return Err("abstract or native".to_string());
@@ -56,7 +59,7 @@ pub fn translate_constructor_body(
     }
     let desc = class.member_desc(method)?.to_vec();
     let helper_desc = hidden_descriptor(class.class_name()?, &desc, false)?;
-    translate_body(class, method, helper_name.as_bytes(), &helper_desc, true, start_pc)
+    translate_body(class, method, helper_name.as_bytes(), &helper_desc, true, start_pc, clinit_guard)
 }
 
 pub fn translate_helper_body(
@@ -64,11 +67,12 @@ pub fn translate_helper_body(
     method: &Member,
     helper_name: &str,
     helper_desc: &[u8],
+    clinit_guard: Option<&str>,
 ) -> Result<TranslatedFunction, String> {
     if method.access_flags & (ACC_ABSTRACT | ACC_NATIVE) != 0 {
         return Err("abstract or native".to_string());
     }
-    translate_body(class, method, helper_name.as_bytes(), helper_desc, true, 0)
+    translate_body(class, method, helper_name.as_bytes(), helper_desc, true, 0, clinit_guard)
 }
 
 fn push_jni_encoded(out: &mut String, bytes: &[u8]) {
@@ -101,7 +105,7 @@ fn push_jni_encoded(out: &mut String, bytes: &[u8]) {
     }
 }
 
-fn jni_symbol(class_name: &[u8], method_name: &[u8], desc: &[u8]) -> String {
+pub fn jni_symbol(class_name: &[u8], method_name: &[u8], desc: &[u8]) -> String {
     let mut out = String::from("Java_");
     push_jni_encoded(&mut out, class_name);
     out.push('_');
@@ -128,6 +132,7 @@ fn translate_body(
     native_desc: &[u8],
     is_static: bool,
     start_pc: usize,
+    clinit_guard: Option<&str>,
 ) -> Result<TranslatedFunction, String> {
     let md = parse_method_descriptor(native_desc)?;
     let code = parse_code_attr(class, method)?.ok_or_else(|| "no Code attribute".to_string())?;
@@ -184,6 +189,7 @@ fn translate_body(
         pc: 0,
         next: 0,
         b: String::new(),
+        clinit_guard: clinit_guard.map(|s| s.to_string()),
     };
     t.gen_function(insns, &code, &symbol)?;
     Ok(TranslatedFunction { rust: t.b })
@@ -337,6 +343,9 @@ impl<'a> MethodTranslator<'a> {
         self.line("    let mut exc_off: u32 = 0;");
         for l in init.lines() {
             let _ = writeln!(self.b, "    {}", l);
+        }
+        if let Some(guard) = &self.clinit_guard {
+            self.line(&format!("    {}(env, _clazz);", guard));
         }
         self.line("    'exec: loop {");
         self.line("        match state {");

@@ -687,22 +687,4 @@ pub fn member_annotations<'a>(class: &'a ClassFile, member: &'a Member) -> Vec<&
     annotation_attrs_class(class, &member.attributes)
 }
 
-pub fn build_loader_class(
-    template: &[u8],
-    replacements: &[(&[u8], &[u8])],
-) -> Result<Vec<u8>, String> {
-    let mut cf = ClassFile::parse(template)?;
-    for entry in &mut cf.cp {
-        if let Cp::Utf8(value) = entry {
-            for (from, to) in replacements {
-                loop {
-                    let Some(pos) = value.windows(from.len()).position(|w| w == *from) else {
-                        break;
-                    };
-                    value.splice(pos..pos + from.len(), to.iter().copied());
-                }
-            }
-        }
-    }
-    Ok(cf.to_bytes())
-}
+

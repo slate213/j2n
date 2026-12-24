@@ -10,15 +10,11 @@ repository = "https://github.com/slate213/j2n"
 name = "j2n"
 path = "src/main.rs"
 
-[features]
-default = ["gui"]
-gui = ["dep:eframe", "dep:rfd"]
-
 [dependencies]
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
-rfd = { version = "0.15", optional = true }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+rfd = { version = "0.15" }
 
 [profile.release]
 opt-level = 3

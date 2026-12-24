@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 pub enum CliAction {
     Run(Options),
+    InstallDeps,
     Gui(Option<Options>),
     Help,
     Version,
@@ -13,7 +14,12 @@ j2n - transpile .jar files into native JNI code and generate output .jar files
 
 USAGE:
     j2n [OPTIONS] <jarFile> <outputDirectory>
+    j2n install-deps
     j2n --gui [OPTIONS]
+
+COMMANDS:
+    install-deps                Check for rustc and a native linker, and install
+                                missing dependencies (rustup, MinGW/MSVC tools)
 
 OPTIONS:
     -w, --white-list <FILE>     Only convert methods listed in FILE
@@ -34,6 +40,7 @@ OPTIONS:
     -l, --libraries <DIR>       Accepted for native-obfuscator compatibility;
                                 j2n converts the input jar and ignores DIR
         --gui                   Launch the graphical interface
+        --install-deps          Same as the install-deps command
     -h, --help                  Show this help
     -V, --version               Show version
 
@@ -55,6 +62,7 @@ struct Parsed {
     keep_sources: bool,
     rustc: Option<PathBuf>,
     gui: bool,
+    install_deps: bool,
 }
 
 fn take_value(
@@ -73,6 +81,9 @@ fn take_value(
 }
 
 pub fn parse(args: &[String]) -> Result<CliAction, String> {
+    if args.len() == 1 && args[0] == "install-deps" {
+        return Ok(CliAction::InstallDeps);
+    }
     let mut p = Parsed::default();
     let mut i = 0usize;
     let mut positional: Vec<String> = Vec::new();
@@ -103,6 +114,7 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
             "--gui" => p.gui = true,
+            "--install-deps" => p.install_deps = true,
             "-a" | "--annotations" => p.annotations = true,
             "--keep-sources" | "--debug" => p.keep_sources = true,
             "-l" | "--libraries" => {
@@ -162,6 +174,13 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
         keep_sources: p.keep_sources,
         rustc: p.rustc.clone(),
     };
+
+    if p.install_deps {
+        if !positional.is_empty() || p.gui {
+            return Err("--install-deps does not take other arguments".to_string());
+        }
+        return Ok(CliAction::InstallDeps);
+    }
 
     if p.gui {
         if positional.is_empty() {
