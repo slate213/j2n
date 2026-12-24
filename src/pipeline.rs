@@ -727,7 +727,7 @@ fn strip_moved_fields(
 pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, String> {
     let started = std::time::Instant::now();
     let mut compile_seconds: Option<f64> = None;
-    let mut cache_hit = false;
+    let cache_hit: bool;
     let target_host: String;
     let target_lib: String;
     let rustc_used: String;
