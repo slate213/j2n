@@ -8,6 +8,7 @@ mod gui;
 mod loader;
 mod pipeline;
 mod runtime_rs;
+mod settings;
 mod translate;
 
 fn main() {
@@ -32,6 +33,12 @@ fn main() {
                 eprintln!("error: {}", e);
                 std::process::exit(1);
             }
+            let status = deps::status(rustc.as_deref(), linker.as_deref());
+            let detected_linker = deps::detected_linker_path(linker.as_deref());
+            settings::save(
+                status.rustc.as_deref(),
+                detected_linker.as_deref(),
+            );
         }
         cli::CliAction::Run(opts) => {
             use std::io::Write;

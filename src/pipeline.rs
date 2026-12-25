@@ -602,7 +602,8 @@ fn rustc_from_env() -> Option<PathBuf> {
             }
         }
     }
-    None
+    let (saved, _) = crate::settings::load();
+    saved
 }
 
 pub fn resolve_rustc(explicit: Option<PathBuf>) -> PathBuf {
@@ -1358,6 +1359,9 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
 
     let rustc_start = Instant::now();
     let rustc_path = resolve_rustc(opts.rustc.clone());
+    let (saved_rustc, saved_linker) = crate::settings::load();
+    let linker = opts.linker.clone().or(saved_linker);
+    let _ = saved_rustc;
     rustc_used = rustc_path.display().to_string();
     log(&format!("Checking rustc version: {}", rustc_path.display()));
     let vv = Command::new(&rustc_path)
@@ -1370,6 +1374,9 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             String::from_utf8_lossy(&vv.stderr).trim()
         ));
     }
+    let detected_linker = crate::deps::detected_linker_path(linker.as_deref());
+    let linker = linker.or(detected_linker);
+    crate::settings::save(Some(rustc_path.as_path()), linker.as_deref());
     let vv_text = String::from_utf8_lossy(&vv.stdout);
     let host = vv_text
         .lines()
@@ -1395,7 +1402,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     ext.hash(&mut key_hasher);
     compile_flags.hash(&mut key_hasher);
     rustc_path.to_string_lossy().hash(&mut key_hasher);
-    linker_fingerprint(opts.linker.as_deref()).hash(&mut key_hasher);
+    linker_fingerprint(linker.as_deref()).hash(&mut key_hasher);
     source.hash(&mut key_hasher);
     let cache_key = format!("{:016x}", key_hasher.finish());
     let cache_dir = cache_dir();
@@ -1429,7 +1436,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             rustc_path.display()
         ));
         let compile_start = Instant::now();
-    let mut compile_cmd = rustc_command(&rustc_path, &host, opts.linker.as_deref());
+    let mut compile_cmd = rustc_command(&rustc_path, &host, linker.as_deref());
     compile_cmd
         .arg("--edition=2021")
         .arg("--crate-type=cdylib")
@@ -1561,7 +1568,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         let _ = writeln!(body, "input: {}", opts.jar.display());
         let _ = writeln!(body, "output: {}", output_jar.display());
         let _ = writeln!(body, "rustc: {}", rustc_used);
-        let _ = writeln!(body, "linker: {}", opts.linker.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<default>".to_string()));
+        let _ = writeln!(body, "linker: {}", linker.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<default>".to_string()));
         let _ = writeln!(body, "target: {} ({})", target_host, target_lib);
         let _ = writeln!(body, "annotations: {}", opts.annotations);
         let _ = writeln!(body, "keep_sources: {}", opts.keep_sources);

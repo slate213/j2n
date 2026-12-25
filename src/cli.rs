@@ -41,7 +41,7 @@ OPTIONS:
         --debug-report          Write j2n-debug.txt with build info to output dir
         --debug                 Compatibility alias for --keep-sources
         --no-cache              Disable native library compilation cache (forces a fresh build)
-        --rustc <PATH>          rustc executable to use (default: $J2N_RUSTC or rustc)
+        --rustc <PATH>          rustc executable to use (default: $J2N_RUSTC, saved settings, or rustc)
         --linker <PATH>         Native linker/compiler to use (gcc/clang/link.exe). Added to PATH for rustc.
     -p, --platform <PLATFORM>   Target platform: hotspot (default) or std_java
     -l, --libraries <DIR>       Accepted for native-obfuscator compatibility;

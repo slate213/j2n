@@ -198,6 +198,7 @@ impl App {
             deps_running: None,
             rx: None,
         };
+        let (saved_rustc, saved_linker) = crate::settings::load();
         if let Some(o) = prefill {
             app.jar = o.jar.to_string_lossy().into_owned();
             app.output = o.output.to_string_lossy().into_owned();
@@ -219,16 +220,31 @@ impl App {
                 app.linker = p.to_string_lossy().into_owned();
             }
         }
+        if app.rustc.trim().is_empty() {
+            if let Some(p) = saved_rustc { app.rustc = p.to_string_lossy().into_owned(); }
+        }
+        if app.linker.trim().is_empty() {
+            if let Some(p) = saved_linker { app.linker = p.to_string_lossy().into_owned(); }
+        }
         app.refresh_deps_status();
         app
     }
 
     fn refresh_deps_status(&mut self) {
         let explicit = Self::opt_path(&self.rustc);
+        let explicit_linker = Self::opt_path(&self.linker);
         self.deps_status = Some(deps::status(
             explicit.as_deref(),
-            Self::opt_path(&self.linker).as_deref(),
+            explicit_linker.as_deref(),
         ));
+        let detected_linker = deps::detected_linker_path(explicit_linker.as_deref());
+        let rustc = explicit
+            .as_deref()
+            .or_else(|| self.deps_status.as_ref().and_then(|s| s.rustc.as_deref()));
+        crate::settings::save(
+            rustc,
+            explicit_linker.as_deref().or(detected_linker.as_deref()),
+        );
     }
 
     fn opt_path(s: &str) -> Option<PathBuf> {

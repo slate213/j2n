@@ -44,7 +44,7 @@ j2n --gui [OPTIONS]
 | `--debug-report` | Write `j2n-debug.txt` (options, target, timing, counts) to the output directory |
 | `--debug` | Compatibility alias for `--keep-sources` |
 | `--no-cache` | Disable the native library compilation cache (force a fresh `rustc` build) |
-| `--rustc <PATH>` | Rust compiler to use (default: `$J2N_RUSTC`, then `rustc`) |
+| `--rustc <PATH>` | Rust compiler to use (default: `$J2N_RUSTC`, saved settings, then `rustc`) |
 | `--linker <PATH>` | Native linker/compiler to use (added to `PATH`, and passed to `-C linker=` for gcc/clang). Also accepted by `install-deps` |
 | `-p, --platform <PLATFORM>` | Target platform: `hotspot` (default) or `std_java` (case-insensitive) |
 | `-l, --libraries <DIR>` | Accepted for `native-obfuscator` compatibility; ignored (j2n converts only the input jar) |
@@ -75,7 +75,7 @@ com/example/*#get**
 ### Requirements
 
 - `j2n` itself is a single binary with the GUI always compiled in.
-- At runtime, converting jars needs `rustc` and a working native linker for that toolchain. Run `j2n install-deps` (or click **Install dependencies** in the GUI) to check for missing dependencies and install Rust via `rustup`, add the matching Rust target, install a native linker (MinGW, MSVC Build Tools, or a system C compiler), and install Linux GUI system packages where needed. In the GUI's **Dependencies** section (or with `--rustc` / `--linker`), you can type or browse to the paths of existing `rustc` and linker executables instead of installing them.
+- At runtime, converting jars needs `rustc` and a working native linker for that toolchain. Run `j2n install-deps` (or click **Install dependencies** in the GUI) to check for missing dependencies and install Rust via `rustup`, add the matching Rust target, install a native linker (MinGW, MSVC Build Tools, or a system C compiler), and install Linux GUI system packages where needed. In the GUI's **Dependencies** section (or with `--rustc` / `--linker`), you can type command names (for example `rustc` or `gcc`) or browse to the paths of existing `rustc` and linker executables instead of installing them. Resolved dependency locations are auto-saved to `%APPDATA%\J2N\settings.txt` on Windows (`$XDG_CONFIG_HOME/J2N/settings.txt` or `$HOME/.config/J2N/settings.txt` elsewhere) and reused automatically on later runs.
 - On Windows, if the selected `rustc` is the MSVC toolchain and `link.exe` is unavailable, install the Visual Studio C++ Build Tools or use a GNU Rust toolchain via `--rustc`, `J2N_RUSTC` (process or Windows user environment), or the GUI. For `windows-gnu` hosts, `j2n` automatically adds common MinGW `bin` directories (including Scoop and MSYS2) to `PATH` when `gcc` is not already available.
 - Generated source is available with `--keep-sources` for debugging or manual compilation.
 

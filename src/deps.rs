@@ -26,6 +26,32 @@ impl DependencyStatus {
     }
 }
 
+pub fn detected_linker_path(explicit_linker: Option<&Path>) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_linker {
+        return resolve_linker(explicit);
+    }
+    let path = resolve_rustc(None);
+    let host = rustc_host(&path)?;
+    let lower = host.to_ascii_lowercase();
+    if lower.contains("windows-msvc") {
+        find_msvc_link()
+            .and_then(|s| s.split_once(": ").map(|(_, p)| PathBuf::from(p.trim())))
+    } else if lower.contains("windows-gnu") {
+        find_min_mingw_gcc()
+    } else if lower.contains("darwin") || lower.contains("apple") {
+        let output = Command::new("xcode-select").arg("-p").output().ok()?;
+        if output.status.success() {
+            find_unix_compiler()
+                .and_then(|s| s.split_once(": ").map(|(_, p)| PathBuf::from(p.trim())))
+        } else {
+            None
+        }
+    } else {
+        find_unix_compiler()
+            .and_then(|s| s.split_once(": ").map(|(_, p)| PathBuf::from(p.trim())))
+    }
+}
+
 pub fn status(explicit_rustc: Option<&Path>, explicit_linker: Option<&Path>) -> DependencyStatus {
     let path = resolve_rustc(explicit_rustc.map(Path::to_path_buf));
     let host = rustc_host(&path);
