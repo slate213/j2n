@@ -41,6 +41,7 @@ j2n --gui [OPTIONS]
 | `--custom-lib-dir <DIR>` | Directory inside the jar for the native library (default `native0`) |
 | `--plain-lib-name <NAME>` | Use `System.loadLibrary(NAME)` and copy the library to the output directory instead of embedding/extracting it |
 | `--keep-sources` | Keep generated Rust source and native library in `<outputDirectory>/j2n-gen` |
+| `--debug-report` | Write `j2n-debug.txt` (options, target, timing, counts) to the output directory |
 | `--debug` | Compatibility alias for `--keep-sources` |
 | `--rustc <PATH>` | Rust compiler to use (default: `$J2N_RUSTC`, then `rustc`) |
 | `-p, --platform <PLATFORM>` | Target platform: `hotspot` (default) or `std_java` (case-insensitive) |
