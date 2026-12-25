@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -34,7 +34,32 @@ pub struct Options {
     pub keep_sources: bool,
     pub rustc: Option<PathBuf>,
     pub linker: Option<PathBuf>,
+    pub no_cache: bool,
     pub debug_report: bool,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct PhaseTimings {
+    pub jar_read: f64,
+    pub analysis: f64,
+    pub codegen: f64,
+    pub rustc: f64,
+    pub embed: f64,
+    pub total: f64,
+}
+
+impl PhaseTimings {
+    fn report(&self) -> String {
+        format!(
+            "jar_read: {:.2}s\nbytecode_analysis: {:.2}s\nrust_codegen: {:.2}s\nrustc_compile_and_link: {:.2}s\ndll_embedding: {:.2}s\ntotal_seconds: {:.2}s",
+            self.jar_read,
+            self.analysis,
+            self.codegen,
+            self.rustc,
+            self.embed,
+            self.total
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +69,8 @@ pub struct RunResult {
     pub converted_methods: usize,
     pub converted_classes: usize,
     pub skipped_methods: usize,
+    pub phases: PhaseTimings,
+    pub cache_hit: bool,
 }
 
 struct ClassOutcome {
@@ -635,6 +662,81 @@ fn rustc_command(rustc_path: &Path, host: &str, linker: Option<&Path>) -> Comman
     cmd
 }
 
+fn cache_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("J2N_CACHE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("j2n").join("cache");
+    }
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
+        return PathBuf::from(xdg).join("j2n");
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return PathBuf::from(home).join(".cache").join("j2n");
+    }
+    env::temp_dir().join("j2n-native-cache")
+}
+
+fn linker_fingerprint(linker: Option<&Path>) -> String {
+    let Some(path) = linker else {
+        return "<default>".to_string();
+    };
+    let version = Command::new(path)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let meta = fs::metadata(path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}|{}|{}|{}", path.display(), len, mtime, version)
+}
+
+fn valid_cached_lib(bytes: &[u8], ext: &str) -> bool {
+    if bytes.len() < 64 {
+        return false;
+    }
+    match ext {
+        "dll" => bytes.starts_with(b"MZ"),
+        "so" => bytes.starts_with(b"\x7fELF"),
+        "dylib" => bytes.starts_with(b"\xcf\xfa\xed\xfe") || bytes.starts_with(b"\xfe\xed\xfa\xcf"),
+        _ => true,
+    }
+}
+
+fn write_cache_file(cache_path: &Path, lib_path: &Path) {
+    if fs::create_dir_all(cache_path.parent().unwrap_or(Path::new("."))).is_err() {
+        return;
+    }
+    let name = cache_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cached.dll".to_string());
+    let tmp = cache_path.with_file_name(format!("{}.{}.tmp", name, std::process::id()));
+    if fs::copy(lib_path, &tmp).is_ok() {
+        if fs::rename(&tmp, cache_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn write_phases_report(body: &mut String, phases: &PhaseTimings) {
+    let _ = writeln!(body, "{}", phases.report());
+}
+
 fn write_jar(
     path: &Path,
     entries: &[(String, Vec<u8>)],
@@ -740,8 +842,9 @@ fn strip_moved_fields(
 }
 
 pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, String> {
-    let started = std::time::Instant::now();
-    let mut compile_seconds: Option<f64> = None;
+    let started = Instant::now();
+    let mut phases = PhaseTimings::default();
+    let mut cache_hit = false;
     let target_host: String;
     let target_lib: String;
     let rustc_used: String;
@@ -810,16 +913,6 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         class_entries
     ));
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
-    let mut guards: Vec<ClinitGuard> = Vec::new();
-    let mut original_main: Option<String> = None;
-    let mut rust_functions: Vec<String> = Vec::new();
-    let mut converted_methods = 0usize;
-    let mut skipped_methods = 0usize;
-    let mut converted_classes = 0usize;
-    let mut converted_class_names: HashSet<Vec<u8>> = HashSet::new();
-    let mut total_classes = 0usize;
-    let mut class_index = 0usize;
-
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -839,9 +932,6 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         if strip_entry(&name) {
             continue;
         }
-        if name == "META-INF/MANIFEST.MF" {
-            original_main = manifest_main(&data).filter(|m| m != "dev/j2n/Loader");
-        }
         if name == "module-info.class" || name.ends_with("/module-info.class") {
             log(&format!("Updating module-info: {}", name));
             if let Ok(mut cf) = ClassFile::parse(&data) {
@@ -849,49 +939,163 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
                     data = cf.to_bytes();
                 }
             }
-            entries.push((name, data));
-            continue;
         }
+        entries.push((name, data));
+    }
+    let original_main = entries
+        .iter()
+        .find(|(name, _)| name == "META-INF/MANIFEST.MF")
+        .and_then(|(_, data)| manifest_main(data))
+        .filter(|m| m != "dev/j2n/Loader");
+    phases.jar_read = started.elapsed().as_secs_f64();
+    let analysis_start = Instant::now();
+
+    let mut class_work: Vec<(usize, usize)> = Vec::with_capacity(class_entries);
+    let mut class_index = 0usize;
+    for (entry_idx, (name, _)) in entries.iter().enumerate() {
         if !name.starts_with("META-INF/")
             && name.ends_with(".class")
             && !name.ends_with("module-info.class")
         {
-            total_classes += 1;
             class_index += 1;
-            log(&format!(
-                "Converting class {}/{}: {}",
-                class_index, class_entries, name
-            ));
-            if let Ok(mut cf) = ClassFile::parse(&data) {
-                let keep_clinit = original_main.is_none() && class_has_main(&cf).unwrap_or(false);
-                let guard_symbol = format!("clinit_ensure_{}", class_index);
-                let outcome = process_class(
-                    &mut cf,
-                    &filter,
-                    &mut rust_functions,
-                    &guard_symbol,
-                    keep_clinit,
-                    &mut guards,
-                )?;
-                log(&format!(
-                    "  -> {} converted, {} kept as bytecode",
-                    outcome.converted, outcome.skipped
-                ));
-                converted_methods += outcome.converted;
-                skipped_methods += outcome.skipped;
-                if outcome.changed {
-                    converted_classes += 1;
-                    if let Ok(name) = cf.class_name() {
-                        converted_class_names.insert(name.to_vec());
+            class_work.push((entry_idx, class_index));
+        }
+    }
+
+    struct WorkResult {
+        entry_idx: usize,
+        data: Vec<u8>,
+        log_lines: Vec<String>,
+        rust_functions: Vec<String>,
+        guards: Vec<ClinitGuard>,
+        outcome: Option<ClassOutcome>,
+        error: Option<String>,
+        class_name: Option<Vec<u8>>,
+    }
+
+    let process_one = |entry_idx: usize, ci: usize| -> WorkResult {
+        let (name, data) = &entries[entry_idx];
+        let mut w = WorkResult {
+            entry_idx,
+            data: data.clone(),
+            log_lines: Vec::new(),
+            rust_functions: Vec::new(),
+            guards: Vec::new(),
+            outcome: None,
+            error: None,
+            class_name: None,
+        };
+        w.log_lines.push(format!(
+            "Converting class {}/{}: {}",
+            ci, class_entries, name
+        ));
+        if let Ok(mut cf) = ClassFile::parse(&w.data) {
+            let keep_clinit = original_main.is_none() && class_has_main(&cf).unwrap_or(false);
+            let guard_symbol = format!("clinit_ensure_{}", ci);
+            match process_class(
+                &mut cf,
+                &filter,
+                &mut w.rust_functions,
+                &guard_symbol,
+                keep_clinit,
+                &mut w.guards,
+            ) {
+                Ok(outcome) => {
+                    w.log_lines.push(format!(
+                        "  -> {} converted, {} kept as bytecode",
+                        outcome.converted, outcome.skipped
+                    ));
+                    if outcome.changed {
+                        w.class_name = cf.class_name().ok().map(|n| n.to_vec());
+                        w.data = cf.to_bytes();
                     }
-                    data = cf.to_bytes();
+                    w.outcome = Some(outcome);
                 }
-            } else {
-                log("  -> skipped (unable to parse class file)");
+                Err(e) => {
+                    w.log_lines.push(format!("  -> error: {}", e));
+                    w.error = Some(format!("failed to convert {}: {}", name, e));
+                }
+            }
+        } else {
+            w.log_lines.push("  -> skipped (unable to parse class file)".to_string());
+        }
+        w
+    };
+
+    let mut results: Vec<WorkResult> = Vec::with_capacity(class_work.len());
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if threads > 1 && class_work.len() >= 8 {
+        let chunk_size = (class_work.len() + threads - 1) / threads;
+        let chunks: Vec<Vec<(usize, usize)>> = class_work
+            .chunks(chunk_size)
+            .map(|c| c.to_vec())
+            .collect();
+        let mut per_chunk: Vec<Vec<WorkResult>> = (0..chunks.len()).map(|_| Vec::new()).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in &chunks {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &(entry_idx, ci) in chunk {
+                        out.push(process_one(entry_idx, ci));
+                    }
+                    out
+                }));
+            }
+            for (idx, handle) in handles.into_iter().enumerate() {
+                if let Ok(res) = handle.join() {
+                    per_chunk[idx] = res;
+                }
+            }
+        });
+        for chunk in per_chunk {
+            results.extend(chunk);
+        }
+    } else {
+        for &(entry_idx, ci) in &class_work {
+            results.push(process_one(entry_idx, ci));
+        }
+    }
+    results.sort_by_key(|r| r.entry_idx);
+
+    let mut guards: Vec<ClinitGuard> = Vec::new();
+    let mut rust_functions: Vec<String> = Vec::new();
+    let mut converted_methods = 0usize;
+    let mut skipped_methods = 0usize;
+    let mut converted_classes = 0usize;
+    let mut converted_class_names: HashSet<Vec<u8>> = HashSet::new();
+    let mut class_error: Option<String> = None;
+    for w in results {
+        for line in &w.log_lines {
+            log(line);
+        }
+        if class_error.is_none() {
+            if let Some(err) = w.error {
+                class_error = Some(err);
             }
         }
-        entries.push((name, data));
+        if let Some(outcome) = w.outcome {
+            converted_methods += outcome.converted;
+            skipped_methods += outcome.skipped;
+            if outcome.changed {
+                converted_classes += 1;
+                if let Some(name) = w.class_name {
+                    converted_class_names.insert(name);
+                }
+            }
+        }
+        entries[w.entry_idx].1 = w.data;
+        rust_functions.extend(w.rust_functions);
+        guards.extend(w.guards);
     }
+    if let Some(err) = class_error {
+        return Err(err);
+    }
+    let total_classes = class_work.len();
+    phases.analysis = analysis_start.elapsed().as_secs_f64();
 
     log(&format!(
         "Scanned {} classes: converted {} methods in {} classes, kept {} methods as bytecode",
@@ -921,15 +1125,35 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
                 .map_err(|e| format!("failed to write {}: {}", report_path.display(), e))?;
             log(&format!("Wrote debug report: {}", report_path.display()));
         }
+        phases.total = started.elapsed().as_secs_f64();
+        if opts.debug_report {
+            let report_path = opts.output.join("j2n-debug.txt");
+            let mut body = String::new();
+            let _ = writeln!(body, "j2n debug report");
+            let _ = writeln!(body, "version: {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(body, "input: {}", opts.jar.display());
+            let _ = writeln!(body, "output: {}", output_jar.display());
+            let _ = writeln!(body, "converted_methods: {}", converted_methods);
+            let _ = writeln!(body, "converted_classes: {}", converted_classes);
+            let _ = writeln!(body, "skipped_methods: {}", skipped_methods);
+            let _ = writeln!(body, "cache_hit: {}", false);
+            write_phases_report(&mut body, &phases);
+            fs::write(&report_path, body)
+                .map_err(|e| format!("failed to write {}: {}", report_path.display(), e))?;
+            log(&format!("Wrote debug report: {}", report_path.display()));
+        }
         return Ok(RunResult {
             output_jar,
             native_lib: None,
             converted_methods,
             converted_classes,
             skipped_methods,
+            phases,
+            cache_hit: false,
         });
     }
 
+    let codegen_start = Instant::now();
     let bytecode_refs = collect_bytecode_field_refs(&entries);
     let moved_fields = strip_moved_fields(&mut entries, &bytecode_refs, &converted_class_names);
     log(&format!(
@@ -1024,7 +1248,9 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     ));
     fs::write(&src_path, &source)
         .map_err(|e| format!("failed to write {}: {}", src_path.display(), e))?;
+    phases.codegen = codegen_start.elapsed().as_secs_f64();
 
+    let rustc_start = Instant::now();
     let rustc_path = resolve_rustc(opts.rustc.clone());
     rustc_used = rustc_path.display().to_string();
     log(&format!("Checking rustc version: {}", rustc_path.display()));
@@ -1055,28 +1281,39 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     let compile_flags = "opt-level=2 debuginfo=0 strip=debuginfo";
     let mut key_hasher = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut key_hasher);
+    RUNTIME.hash(&mut key_hasher);
     vv_text.hash(&mut key_hasher);
     host.hash(&mut key_hasher);
+    arch.hash(&mut key_hasher);
+    os_name.hash(&mut key_hasher);
+    ext.hash(&mut key_hasher);
     compile_flags.hash(&mut key_hasher);
     rustc_path.to_string_lossy().hash(&mut key_hasher);
-    opts.linker.as_ref().map(|p| p.to_string_lossy().into_owned()).hash(&mut key_hasher);
+    linker_fingerprint(opts.linker.as_deref()).hash(&mut key_hasher);
     source.hash(&mut key_hasher);
     let cache_key = format!("{:016x}", key_hasher.finish());
-    let cache_dir = env::temp_dir().join("j2n-native-cache");
+    let cache_dir = cache_dir();
     let cache_path = cache_dir.join(format!("{}-{}.{}", env!("CARGO_PKG_VERSION"), cache_key, ext));
+    log(&format!("Cache directory: {}", cache_dir.display()));
     let mut lib_bytes = Vec::new();
-    let mut cache_hit = false;
-    if cache_path.is_file() {
+    if !opts.no_cache && cache_path.is_file() {
         if let Ok(bytes) = fs::read(&cache_path) {
-            fs::copy(&cache_path, &lib_path)
-                .map_err(|e| format!("failed to restore cached native library: {}", e))?;
-            log(&format!(
-                "Using cached native library: {} ({} bytes)",
-                cache_path.display(),
-                bytes.len()
-            ));
-            lib_bytes = bytes;
-            cache_hit = true;
+            if valid_cached_lib(&bytes, &ext) {
+                fs::copy(&cache_path, &lib_path)
+                    .map_err(|e| format!("failed to restore cached native library: {}", e))?;
+                log(&format!(
+                    "Using cached native library: {} ({} bytes)",
+                    cache_path.display(),
+                    bytes.len()
+                ));
+                lib_bytes = bytes;
+                cache_hit = true;
+            } else {
+                log(&format!(
+                    "Ignoring invalid cached native library: {}",
+                    cache_path.display()
+                ));
+            }
         }
     }
     if !cache_hit {
@@ -1085,7 +1322,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             host,
             rustc_path.display()
         ));
-        let compile_start = std::time::Instant::now();
+        let compile_start = Instant::now();
         let compile = rustc_command(&rustc_path, &host, opts.linker.as_deref())
             .arg("--edition=2021")
             .arg("--crate-type=cdylib")
@@ -1126,31 +1363,17 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         lib_bytes = fs::read(&lib_path)
             .map_err(|e| format!("failed to read {}: {}", lib_path.display(), e))?;
         let secs = compile_start.elapsed().as_secs_f64();
-        compile_seconds = Some(secs);
         log(&format!(
             "Compiled native library: {} bytes in {:.2}s",
             lib_bytes.len(),
             secs
         ));
-        if fs::create_dir_all(&cache_dir).is_ok() {
-            let file_name = cache_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| cache_key.clone());
-            let tmp = cache_path.with_file_name(format!(
-                "{}.{}.tmp",
-                file_name,
-                std::process::id()
-            ));
-            if fs::copy(&lib_path, &tmp).is_ok() {
-                if fs::rename(&tmp, &cache_path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = fs::remove_file(&tmp);
-            }
+        if valid_cached_lib(&lib_bytes, &ext) {
+            write_cache_file(&cache_path, &lib_path);
         }
     }
+    phases.rustc = rustc_start.elapsed().as_secs_f64();
+    let embed_start = Instant::now();
 
     let plain_name = opts
         .plain_lib_name
@@ -1203,6 +1426,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         }
     }
 
+    phases.embed = embed_start.elapsed().as_secs_f64();
     log(&format!("Writing output jar: {}", output_jar.display()));
     write_jar(&output_jar, &entries, &extra)?;
     log(&format!("Wrote {}", output_jar.display()));
@@ -1212,7 +1436,8 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     } else {
         let _ = fs::remove_dir_all(&build_dir);
     }
-    log(&format!("Total time: {:.2}s", started.elapsed().as_secs_f64()));
+    phases.total = started.elapsed().as_secs_f64();
+    log(&format!("Total time: {:.2}s", phases.total));
     if opts.debug_report {
         let report_path = opts.output.join("j2n-debug.txt");
         let mut body = String::new();
@@ -1233,8 +1458,8 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         let _ = writeln!(body, "converted_classes: {}", converted_classes);
         let _ = writeln!(body, "skipped_methods: {}", skipped_methods);
         let _ = writeln!(body, "cache_hit: {}", cache_hit);
-        if let Some(secs) = compile_seconds { let _ = writeln!(body, "compile_seconds: {:.2}", secs); }
-        let _ = writeln!(body, "total_seconds: {:.2}", started.elapsed().as_secs_f64());
+        let _ = writeln!(body, "compile_seconds: {:.2}", phases.rustc);
+        write_phases_report(&mut body, &phases);
         fs::write(&report_path, body)
             .map_err(|e| format!("failed to write {}: {}", report_path.display(), e))?;
         log(&format!("Wrote debug report: {}", report_path.display()));
@@ -1246,5 +1471,52 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         converted_methods,
         converted_classes,
         skipped_methods,
+        phases,
+        cache_hit,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phases_report_contains_all_phases() {
+        let r = PhaseTimings {
+            jar_read: 0.01,
+            analysis: 0.02,
+            codegen: 0.03,
+            rustc: 3.04,
+            embed: 0.05,
+            total: 3.15,
+        }
+        .report();
+        for key in [
+            "jar_read:",
+            "bytecode_analysis:",
+            "rust_codegen:",
+            "rustc_compile_and_link:",
+            "dll_embedding:",
+            "total_seconds:",
+        ] {
+            assert!(r.contains(key), "missing {}", key);
+        }
+    }
+
+    #[test]
+    fn cache_dir_respects_override() {
+        std::env::set_var("J2N_CACHE_DIR", "C:\\j2n-test-cache");
+        assert_eq!(cache_dir(), PathBuf::from("C:\\j2n-test-cache"));
+        std::env::remove_var("J2N_CACHE_DIR");
+    }
+
+    #[test]
+    fn valid_cached_lib_checks_magic() {
+        assert!(!valid_cached_lib(&[0u8; 10], "dll"));
+        let mut dll = vec![0u8; 128];
+        dll[0] = b'M';
+        dll[1] = b'Z';
+        assert!(valid_cached_lib(&dll, "dll"));
+        assert!(!valid_cached_lib(b"MZ too short", "dll"));
+    }
 }

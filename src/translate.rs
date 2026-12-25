@@ -350,21 +350,80 @@ impl<'a> MethodTranslator<'a> {
         self.line("    'exec: loop {");
         self.line("        match state {");
 
+        let mut entry = vec![false; insns.len()];
+        entry[0] = true;
         for (i, insn) in insns.iter().enumerate() {
-            self.pc = insn.pc;
-            self.next = if i + 1 < insns.len() {
-                (i + 1) as u32
-            } else {
-                self.fall_state
-            };
+            let is_branch = matches!(
+                insn.kind,
+                InsnKind::Branch { .. }
+                    | InsnKind::TableSwitch { .. }
+                    | InsnKind::LookupSwitch { .. }
+            );
+            if is_branch && i + 1 < insns.len() {
+                entry[i + 1] = true;
+            }
+        }
+        for &(_, _, handler, _) in &self.exceptions {
+            entry[handler as usize] = true;
+        }
+        let pc_map = &self.pc_map;
+        let mut mark_pc = |pc: usize| {
+            if let Some(&idx) = pc_map.get(&pc) {
+                entry[idx as usize] = true;
+            }
+        };
+        for insn in insns {
+            match &insn.kind {
+                InsnKind::Branch { target } => mark_pc(*target),
+                InsnKind::TableSwitch { default, targets, .. } => {
+                    mark_pc(*default);
+                    for t in targets {
+                        mark_pc(*t);
+                    }
+                }
+                InsnKind::LookupSwitch { default, pairs } => {
+                    mark_pc(*default);
+                    for (_, t) in pairs {
+                        mark_pc(*t);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut i = 0usize;
+        while i < insns.len() {
+            if !entry[i] {
+                i += 1;
+                continue;
+            }
             let _ = writeln!(self.b, "            {}u32 => {{", i);
-            let falls = self.gen_insn(insn)?;
-            if falls {
-                let _ = writeln!(
-                    self.b,
-                    "                state = {}u32; continue 'exec;",
-                    self.next
-                );
+            loop {
+                let insn = &insns[i];
+                self.pc = insn.pc;
+                self.next = if i + 1 < insns.len() {
+                    (i + 1) as u32
+                } else {
+                    self.fall_state
+                };
+                let falls = self.gen_insn(insn)?;
+                i += 1;
+                if !falls || i >= insns.len() || entry[i] {
+                    if falls && i < insns.len() {
+                        let _ = writeln!(
+                            self.b,
+                            "                state = {}u32; continue 'exec;",
+                            i
+                        );
+                    } else if falls {
+                        let _ = writeln!(
+                            self.b,
+                            "                state = {}u32; continue 'exec;",
+                            self.fall_state
+                        );
+                    }
+                    break;
+                }
             }
             self.line("            }");
         }

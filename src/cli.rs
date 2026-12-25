@@ -21,9 +21,9 @@ USAGE:
     j2n --gui [OPTIONS]
 
 COMMANDS:
-    install-deps                Check for rustc and a native linker, and install
+    install-deps                Check/install build dependencies: rustc toolchain,
+                                native linker, and Linux GUI system packages
                                 (accepts --rustc <PATH> and --linker <PATH>)
-                                missing dependencies (rustup, MinGW/MSVC tools)
 
 OPTIONS:
     -w, --white-list <FILE>     Only convert methods listed in FILE
@@ -40,6 +40,7 @@ OPTIONS:
                                 <outputDirectory>/j2n-gen
         --debug-report          Write j2n-debug.txt with build info to output dir
         --debug                 Compatibility alias for --keep-sources
+        --no-cache              Disable native library compilation cache (forces a fresh build)
         --rustc <PATH>          rustc executable to use (default: $J2N_RUSTC or rustc)
         --linker <PATH>         Native linker/compiler to use (gcc/clang/link.exe). Added to PATH for rustc.
     -p, --platform <PLATFORM>   Target platform: hotspot (default) or std_java
@@ -69,6 +70,7 @@ struct Parsed {
     debug_report: bool,
     rustc: Option<PathBuf>,
     linker: Option<PathBuf>,
+    no_cache: bool,
     gui: bool,
     install_deps: bool,
 }
@@ -165,6 +167,7 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
                 let v = take_value(name, inline, args, &mut i)?;
                 p.plain_lib_name = Some(v);
             }
+            "--no-cache" => p.no_cache = true,
             "--rustc" => {
                 let v = take_value(name, inline, args, &mut i)?;
                 p.rustc = Some(PathBuf::from(v));
@@ -189,6 +192,7 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
         keep_sources: p.keep_sources,
         rustc: p.rustc.clone(),
         linker: p.linker.clone(),
+        no_cache: p.no_cache,
         debug_report: p.debug_report,
     };
 

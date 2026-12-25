@@ -70,6 +70,7 @@ pub fn install(
     log("Checking dependencies...");
     install_rustc(explicit_rustc, explicit_linker, log)?;
     install_linker(explicit_rustc, explicit_linker, log)?;
+    install_gui_deps(log)?;
     log(&format!(
         "Dependencies are ready. {}",
         status(normalize_explicit(explicit_rustc), explicit_linker).summary()
@@ -86,6 +87,9 @@ pub fn install_rustc(
     let current = status(explicit_rustc, explicit_linker);
     if let Some(path) = &current.rustc {
         log(&format!("rustc is already available: {}", path.display()));
+        if let (Some(host), Some(rustup)) = (current.host.as_deref(), find_rustup()) {
+            let _ = ensure_host_target(&rustup, host, log);
+        }
         return Ok(());
     }
     log("rustc was not found. Installing the Rust toolchain with rustup...");
@@ -96,6 +100,9 @@ pub fn install_rustc(
             "Rust was installed, but rustc is still not runnable. Restart j2n (or your terminal) and try again."
                 .to_string(),
         );
+    }
+    if let (Some(host), Some(rustup)) = (after.host.as_deref(), find_rustup()) {
+        let _ = ensure_host_target(&rustup, host, log);
     }
     log(&format!(
         "rustc is ready: {} ({})",
@@ -294,6 +301,11 @@ fn ensure_default_toolchain(rustup: &Path, log: &mut dyn FnMut(&str)) -> Result<
     )?;
     run_logged(Command::new(rustup).args(["default", "stable"]), log)?;
     Ok(())
+}
+
+fn ensure_host_target(rustup: &Path, host: &str, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+    log(&format!("Ensuring Rust target is installed: {}", host));
+    run_logged(Command::new(rustup).args(["target", "add", host]), log)
 }
 
 fn install_rustup(log: &mut dyn FnMut(&str)) -> Result<(), String> {
@@ -594,5 +606,42 @@ fn run_logged(cmd: &mut Command, log: &mut dyn FnMut(&str)) -> Result<(), String
     if !status.success() {
         return Err(format!("command failed ({}): {}", status, label));
     }
+    Ok(())
+}
+
+fn install_gui_deps(log: &mut dyn FnMut(&str)) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        log("GUI runtime dependencies: no extra system packages required on this platform.");
+        return Ok(());
+    }
+    let needed = [
+        "libgtk-3-dev",
+        "libxkbcommon-dev",
+        "libwayland-dev",
+        "libxcb-render0-dev",
+        "libxcb-shape0-dev",
+        "libxcb-xfixes0-dev",
+    ];
+    if find_program("apt-get").is_some() {
+        log("Installing GUI build/runtime dependencies for Linux (GTK/Wayland/X11 dev packages)...");
+        let (program, mut args, label): (&str, Vec<&str>, &str) = ("apt-get", vec!["install", "-y"], "Linux GUI dependencies");
+        args.extend_from_slice(&needed);
+        let is_root = env::var("USER").map_or(false, |u| u == "root") || env::var("EUID").map_or(false, |u| u == "0");
+        let wrap = if is_root {
+            None
+        } else if find_program("pkexec").is_some() && (env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some()) {
+            Some("pkexec")
+        } else if find_program("sudo").is_some() {
+            Some("sudo")
+        } else {
+            log("Skipping Linux GUI dependency install: no administrator privilege helper found.");
+            return Ok(());
+        };
+        let mut cmd = if let Some(wrap) = wrap { let mut c = Command::new(wrap); c.arg(program); c } else { Command::new(program) };
+        cmd.args(&args);
+        let _ = label;
+        return run_logged(&mut cmd, log);
+    }
+    log("Skipping Linux GUI dependency install: no supported package manager found (apt-get).");
     Ok(())
 }

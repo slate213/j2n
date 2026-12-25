@@ -43,12 +43,13 @@ j2n --gui [OPTIONS]
 | `--keep-sources` | Keep generated Rust source and native library in `<outputDirectory>/j2n-gen` |
 | `--debug-report` | Write `j2n-debug.txt` (options, target, timing, counts) to the output directory |
 | `--debug` | Compatibility alias for `--keep-sources` |
+| `--no-cache` | Disable the native library compilation cache (force a fresh `rustc` build) |
 | `--rustc <PATH>` | Rust compiler to use (default: `$J2N_RUSTC`, then `rustc`) |
 | `--linker <PATH>` | Native linker/compiler to use (added to `PATH`, and passed to `-C linker=` for gcc/clang). Also accepted by `install-deps` |
 | `-p, --platform <PLATFORM>` | Target platform: `hotspot` (default) or `std_java` (case-insensitive) |
 | `-l, --libraries <DIR>` | Accepted for `native-obfuscator` compatibility; ignored (j2n converts only the input jar) |
 | `--gui` | Launch the graphical interface |
-| `--install-deps` | Check/install Rust and native linker dependencies (same as `j2n install-deps`) |
+| `--install-deps` | Check/install Rust, native linker, and Linux GUI system packages (same as `j2n install-deps`) |
 | `-h, --help` | Show help |
 | `-V, --version` | Show version |
 
@@ -68,13 +69,13 @@ com/example/*#get**
 1. Each class is parsed and eligible methods, including constructors, are translated to Rust code using raw JNI FFI.
 2. Converted normal methods become direct `native` methods on their original class, exported under their JNI long symbol names, with no per-method bridge bytecode. Converted constructors keep only their `super`/`this` prologue and then call one private static native helper per converted constructor shape. Eligible instance and static fields are moved into native storage. Each converted class gets a `<clinit>` that calls `dev.j2n.Loader.ensure()` and, when needed, a static native helper for the original class initializer; static initialization is guarded in Rust with parent-chain ordering and reentrancy protection.
 3. The generated Rust source and a small JNI runtime are compiled with `rustc --crate-type=cdylib`.
-4. The native library and a minimal `dev.j2n.Loader` class generated at runtime are added to the output jar. The loader has no generated native method table and no properties file. Compiled native libraries are cached in the system temp directory keyed by the generated source, compiler version, and flags, so repeated conversions of the same jar skip `rustc`.
+4. The native library and a minimal `dev.j2n.Loader` class generated at runtime are added to the output jar. The loader has no generated native method table and no properties file. Compiled native libraries use a persistent cache (`J2N_CACHE_DIR`, or `%LOCALAPPDATA%\j2n\cache` on Windows / `~/.cache/j2n` elsewhere) keyed by the generated source, embedded runtime, full `rustc -vV` output, target ABI, compiler/linker versions, and optimization flags, so repeated conversions of the same jar skip `rustc`. `--debug-report` writes per-phase timings to `j2n-debug.txt`, and classes are converted in parallel for larger jars while preserving deterministic output.
 5. At runtime the loader extracts the library to a unique temporary file and calls `System.load` (or uses `System.loadLibrary` in plain mode). Every converted class calls `dev.j2n.Loader.ensure()` from its own `<clinit>`, so jars loaded through isolated `URLClassLoader`s (including `JarRsrcLoader` with a `null` or platform parent) register the native library in that loader. Each loader initialization extracts its own unique temporary file so every classloader gets its own native library instance.
 
 ### Requirements
 
 - `j2n` itself is a single binary with the GUI always compiled in.
-- At runtime, converting jars needs `rustc` and a working native linker for that toolchain. Run `j2n install-deps` (or click **Install dependencies** in the GUI) to check for missing dependencies and install Rust via `rustup` and a native linker (MinGW, MSVC Build Tools, or a system C compiler). In the GUI's **Dependencies** section (or with `--rustc` / `--linker`), you can type or browse to the paths of existing `rustc` and linker executables instead of installing them.
+- At runtime, converting jars needs `rustc` and a working native linker for that toolchain. Run `j2n install-deps` (or click **Install dependencies** in the GUI) to check for missing dependencies and install Rust via `rustup`, add the matching Rust target, install a native linker (MinGW, MSVC Build Tools, or a system C compiler), and install Linux GUI system packages where needed. In the GUI's **Dependencies** section (or with `--rustc` / `--linker`), you can type or browse to the paths of existing `rustc` and linker executables instead of installing them.
 - On Windows, if the selected `rustc` is the MSVC toolchain and `link.exe` is unavailable, install the Visual Studio C++ Build Tools or use a GNU Rust toolchain via `--rustc`, `J2N_RUSTC` (process or Windows user environment), or the GUI. For `windows-gnu` hosts, `j2n` automatically adds common MinGW `bin` directories (including Scoop and MSYS2) to `PATH` when `gcc` is not already available.
 - Generated source is available with `--keep-sources` for debugging or manual compilation.
 

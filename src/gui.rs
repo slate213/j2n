@@ -326,6 +326,7 @@ impl App {
             keep_sources: self.keep_sources,
             rustc: Self::opt_path(&self.rustc),
             linker: Self::opt_path(&self.linker),
+            no_cache: false,
             debug_report: self.debug_report,
         };
         let (tx, rx) = mpsc::channel();
@@ -624,6 +625,11 @@ impl eframe::App for App {
                             ),
                         );
                         ui.label(format!("Output jar: {}", r.output_jar.display()));
+                        ui.label(format!(
+                            "Cache: {} | analysis {:.2}s, codegen {:.2}s, rustc {:.2}s, embed {:.2}s, total {:.2}s",
+                            if r.cache_hit { "hit" } else { "miss" },
+                            r.phases.analysis, r.phases.codegen, r.phases.rustc, r.phases.embed, r.phases.total
+                        ));
                     }
                     Err(e) => {
                         ui.colored_label(
