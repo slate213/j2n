@@ -3,7 +3,10 @@ use std::path::PathBuf;
 
 pub enum CliAction {
     Run(Options),
-    InstallDeps,
+    InstallDeps {
+        rustc: Option<PathBuf>,
+        linker: Option<PathBuf>,
+    },
     Gui(Option<Options>),
     Help,
     Version,
@@ -19,6 +22,7 @@ USAGE:
 
 COMMANDS:
     install-deps                Check for rustc and a native linker, and install
+                                (accepts --rustc <PATH> and --linker <PATH>)
                                 missing dependencies (rustup, MinGW/MSVC tools)
 
 OPTIONS:
@@ -37,6 +41,7 @@ OPTIONS:
         --debug-report          Write j2n-debug.txt with build info to output dir
         --debug                 Compatibility alias for --keep-sources
         --rustc <PATH>          rustc executable to use (default: $J2N_RUSTC or rustc)
+        --linker <PATH>         Native linker/compiler to use (gcc/clang/link.exe). Added to PATH for rustc.
     -p, --platform <PLATFORM>   Target platform: hotspot (default) or std_java
     -l, --libraries <DIR>       Accepted for native-obfuscator compatibility;
                                 j2n converts the input jar and ignores DIR
@@ -63,6 +68,7 @@ struct Parsed {
     keep_sources: bool,
     debug_report: bool,
     rustc: Option<PathBuf>,
+    linker: Option<PathBuf>,
     gui: bool,
     install_deps: bool,
 }
@@ -83,13 +89,15 @@ fn take_value(
 }
 
 pub fn parse(args: &[String]) -> Result<CliAction, String> {
-    if args.len() == 1 && args[0] == "install-deps" {
-        return Ok(CliAction::InstallDeps);
-    }
+    let install_command = args.first().map(|s| s.as_str()) == Some("install-deps");
     let mut p = Parsed::default();
     let mut i = 0usize;
     let mut positional: Vec<String> = Vec::new();
     let mut no_more_options = false;
+
+    if install_command {
+        i = 1;
+    }
 
     while i < args.len() {
         let arg = &args[i];
@@ -161,6 +169,10 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
                 let v = take_value(name, inline, args, &mut i)?;
                 p.rustc = Some(PathBuf::from(v));
             }
+            "--linker" => {
+                let v = take_value(name, inline, args, &mut i)?;
+                p.linker = Some(PathBuf::from(v));
+            }
             other => return Err(format!("unknown option: {}", other)),
         }
         i += 1;
@@ -176,14 +188,18 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
         plain_lib_name: p.plain_lib_name.clone(),
         keep_sources: p.keep_sources,
         rustc: p.rustc.clone(),
+        linker: p.linker.clone(),
         debug_report: p.debug_report,
     };
 
-    if p.install_deps {
+    if p.install_deps || install_command {
         if !positional.is_empty() || p.gui {
-            return Err("--install-deps does not take other arguments".to_string());
+            return Err("install-deps does not take positional arguments".to_string());
         }
-        return Ok(CliAction::InstallDeps);
+        return Ok(CliAction::InstallDeps {
+            rustc: p.rustc.clone(),
+            linker: p.linker.clone(),
+        });
     }
 
     if p.gui {

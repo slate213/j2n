@@ -33,6 +33,7 @@ pub struct Options {
     pub plain_lib_name: Option<String>,
     pub keep_sources: bool,
     pub rustc: Option<PathBuf>,
+    pub linker: Option<PathBuf>,
     pub debug_report: bool,
 }
 
@@ -594,10 +595,21 @@ pub fn resolve_rustc(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from("rustc")
 }
 
-fn rustc_command(rustc_path: &Path, host: &str) -> Command {
+fn rustc_command(rustc_path: &Path, host: &str, linker: Option<&Path>) -> Command {
     let mut cmd = Command::new(rustc_path);
+    let existing_path = env::var_os("PATH");
+    let mut prefix: Vec<PathBuf> = Vec::new();
+    if let Some(linker) = linker {
+        if let Some(parent) = linker.parent() {
+            prefix.push(parent.to_path_buf());
+        }
+        if let Some(name) = linker.file_name().and_then(|s| s.to_str()) {
+            if name.to_ascii_lowercase().contains("gcc") || name.to_ascii_lowercase().contains("clang") {
+                cmd.arg("-C").arg(format!("linker={}", linker.display()));
+            }
+        }
+    }
     if host.to_ascii_lowercase().contains("windows-gnu") {
-        let existing_path = env::var_os("PATH");
         let has_gcc = existing_path.as_ref().map_or(false, |path| {
             env::split_paths(path).any(|dir| {
                 dir.join("x86_64-w64-mingw32-gcc.exe").is_file()
@@ -607,14 +619,17 @@ fn rustc_command(rustc_path: &Path, host: &str) -> Command {
         });
         if !has_gcc {
             if let Some(mingw_bin) = find_mingw_bin() {
-                let mut paths = vec![mingw_bin];
-                if let Some(path) = existing_path {
-                    paths.extend(env::split_paths(&path));
-                }
-                if let Ok(joined) = env::join_paths(paths) {
-                    cmd.env("PATH", joined);
-                }
+                prefix.push(mingw_bin);
             }
+        }
+    }
+    if !prefix.is_empty() || existing_path.is_some() {
+        let mut paths = prefix;
+        if let Some(path) = existing_path {
+            paths.extend(env::split_paths(&path));
+        }
+        if let Ok(joined) = env::join_paths(paths) {
+            cmd.env("PATH", joined);
         }
     }
     cmd
@@ -1044,6 +1059,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     host.hash(&mut key_hasher);
     compile_flags.hash(&mut key_hasher);
     rustc_path.to_string_lossy().hash(&mut key_hasher);
+    opts.linker.as_ref().map(|p| p.to_string_lossy().into_owned()).hash(&mut key_hasher);
     source.hash(&mut key_hasher);
     let cache_key = format!("{:016x}", key_hasher.finish());
     let cache_dir = env::temp_dir().join("j2n-native-cache");
@@ -1070,7 +1086,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             rustc_path.display()
         ));
         let compile_start = std::time::Instant::now();
-        let compile = rustc_command(&rustc_path, &host)
+        let compile = rustc_command(&rustc_path, &host, opts.linker.as_deref())
             .arg("--edition=2021")
             .arg("--crate-type=cdylib")
             .arg("-C")
@@ -1091,7 +1107,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
                 || stderr.contains("msvc targets depend on the msvc linker")
             {
                 format!(
-                    "rustc failed: the MSVC linker `link.exe` was not found.\nInstall the Visual Studio C++ Build Tools, or use a GNU Rust toolchain with --rustc, J2N_RUSTC, or the GUI's rustc path field.\n{}",
+                    "rustc failed: the MSVC linker `link.exe` was not found.\nInstall the Visual Studio C++ Build Tools, or use a GNU Rust toolchain with --rustc, J2N_RUSTC, or the GUI's Dependencies path fields.\n{}",
                     stderr.trim()
                 )
             } else {
@@ -1205,6 +1221,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         let _ = writeln!(body, "input: {}", opts.jar.display());
         let _ = writeln!(body, "output: {}", output_jar.display());
         let _ = writeln!(body, "rustc: {}", rustc_used);
+        let _ = writeln!(body, "linker: {}", opts.linker.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<default>".to_string()));
         let _ = writeln!(body, "target: {} ({})", target_host, target_lib);
         let _ = writeln!(body, "annotations: {}", opts.annotations);
         let _ = writeln!(body, "keep_sources: {}", opts.keep_sources);

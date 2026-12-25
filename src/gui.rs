@@ -107,30 +107,41 @@ fn dep_row(
     ui: &mut egui::Ui,
     label: &str,
     status: &str,
+    path_value: &mut String,
+    hint: &str,
     ready: bool,
     button_enabled: bool,
     installing: bool,
     tooltip: &str,
-) -> bool {
+) -> (bool, bool) {
     let mut clicked = false;
+    let mut changed = false;
+    let color = if ready {
+        egui::Color32::from_rgb(60, 170, 80)
+    } else {
+        egui::Color32::from_rgb(200, 145, 55)
+    };
     ui.horizontal(|ui| {
         ui.add_sized([128.0, 20.0], egui::Label::new(label));
-        let button_width = 84.0;
-        let spacing = 8.0;
-        let edit_width = (ui.available_width() - button_width - spacing).max(100.0);
-        let mut text = status.to_string();
-        let color = if ready {
-            egui::Color32::from_rgb(60, 170, 80)
-        } else {
-            egui::Color32::from_rgb(200, 145, 55)
-        };
-        let response = ui.add_enabled(
-            false,
-            egui::TextEdit::singleline(&mut text)
-                .desired_width(edit_width)
-                .text_color(color),
-        );
-        response.on_hover_text(status);
+        let install_width = 84.0;
+        let browse_width = 84.0;
+        let spacing = 16.0;
+        let edit_width = (ui.available_width() - install_width - browse_width - spacing).max(100.0);
+        let resp = ui
+            .add(
+                egui::TextEdit::singleline(path_value)
+                    .hint_text(hint)
+                    .desired_width(edit_width)
+                    .text_color(color),
+            )
+            .on_hover_text(format!("{}\n{}", status, tooltip));
+        if resp.changed() { changed = true; }
+        if ui.button("Browse...").on_hover_text(tooltip).clicked() {
+            if let Some(path) = pick_path(PickKind::File) {
+                *path_value = path.to_string_lossy().into_owned();
+                changed = true;
+            }
+        }
         let button_text = if installing { "Installing" } else { "Install" };
         let button = egui::Button::new(button_text).min_size(egui::vec2(84.0, 20.0));
         if ui
@@ -141,7 +152,7 @@ fn dep_row(
             clicked = true;
         }
     });
-    clicked
+    (clicked, changed)
 }
 
 pub struct App {
@@ -155,6 +166,7 @@ pub struct App {
     keep_sources: bool,
     debug_report: bool,
     rustc: String,
+    linker: String,
     logs: Vec<String>,
     result: Option<Result<RunResult, String>>,
     running: bool,
@@ -177,6 +189,7 @@ impl App {
             keep_sources: false,
             debug_report: false,
             rustc: String::new(),
+            linker: String::new(),
             logs: Vec::new(),
             result: None,
             running: false,
@@ -202,6 +215,9 @@ impl App {
             if let Some(p) = o.rustc {
                 app.rustc = p.to_string_lossy().into_owned();
             }
+            if let Some(p) = o.linker {
+                app.linker = p.to_string_lossy().into_owned();
+            }
         }
         app.refresh_deps_status();
         app
@@ -209,7 +225,10 @@ impl App {
 
     fn refresh_deps_status(&mut self) {
         let explicit = Self::opt_path(&self.rustc);
-        self.deps_status = Some(deps::status(explicit.as_deref()));
+        self.deps_status = Some(deps::status(
+            explicit.as_deref(),
+            Self::opt_path(&self.linker).as_deref(),
+        ));
     }
 
     fn opt_path(s: &str) -> Option<PathBuf> {
@@ -306,6 +325,7 @@ impl App {
             plain_lib_name: Self::opt_string(&self.plain_lib_name),
             keep_sources: self.keep_sources,
             rustc: Self::opt_path(&self.rustc),
+            linker: Self::opt_path(&self.linker),
             debug_report: self.debug_report,
         };
         let (tx, rx) = mpsc::channel();
@@ -344,6 +364,7 @@ impl App {
             return;
         }
         let explicit = Self::opt_path(&self.rustc);
+        let explicit_linker = Self::opt_path(&self.linker);
         self.refresh_deps_status();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -358,8 +379,12 @@ impl App {
                 let _ = tx.send(Msg::Log(line.to_string()));
             };
             let res = match target {
-                InstallTarget::Rustc => deps::install_rustc(explicit.as_deref(), &mut log),
-                InstallTarget::Linker => deps::install_linker(explicit.as_deref(), &mut log),
+                InstallTarget::Rustc => {
+                    deps::install_rustc(explicit.as_deref(), explicit_linker.as_deref(), &mut log)
+                }
+                InstallTarget::Linker => {
+                    deps::install_linker(explicit.as_deref(), explicit_linker.as_deref(), &mut log)
+                }
             };
             if let Err(e) = &res {
                 cmd_err(&format!("error: {}", e));
@@ -388,7 +413,7 @@ impl App {
                         !p.is_absolute() && p.components().count() == 1
                     });
                     if matches!(r, Ok(())) && bare_rustc {
-                        if let Some(path) = deps::status(None).rustc {
+                        if let Some(path) = deps::status(None, None).rustc {
                             if path.is_absolute() {
                                 self.rustc = path.to_string_lossy().into_owned();
                             }
@@ -504,19 +529,6 @@ impl eframe::App for App {
                 PickKind::None,
                 "Use System.loadLibrary(NAME) and copy the native library to the output directory",
             );
-            if let Some(path) = path_row(
-                ui,
-                "rustc path",
-                &mut self.rustc,
-                "rustc",
-                enabled,
-                PickKind::File,
-                "Rust compiler to use (defaults to $J2N_RUSTC or rustc)",
-            ) {
-                self.rustc = path.to_string_lossy().into_owned();
-                self.refresh_deps_status();
-            }
-
             ui.add_space(4.0);
             ui.separator();
             ui.add_space(2.0);
@@ -549,38 +561,33 @@ impl eframe::App for App {
                     false,
                 ),
             };
-            if dep_row(
+            let (install_rustc, rustc_changed) = dep_row(
                 ui,
                 "Rustc",
                 &rustc_status,
+                &mut self.rustc,
+                "path/to/rustc.exe (or rustc)",
                 rustc_ready,
                 enabled && !rustc_ready,
                 self.deps_running == Some(InstallTarget::Rustc),
-                if rustc_ready {
-                    "Rust toolchain is already installed"
-                } else {
-                    "Install rustc with rustup"
-                },
-            ) {
-                self.start_install_deps(InstallTarget::Rustc);
-            }
-            if dep_row(
+                if rustc_ready { "Rust toolchain detected (path can be overridden)" } else { "Install rustc with rustup, or enter an existing rustc path" },
+            );
+            if rustc_changed { self.refresh_deps_status(); }
+            if install_rustc { self.start_install_deps(InstallTarget::Rustc); }
+
+            let (install_linker, linker_changed) = dep_row(
                 ui,
                 "Native linker",
                 &linker_status,
+                &mut self.linker,
+                "path/to/gcc.exe / clang / link.exe",
                 linker_ready,
-                enabled && rustc_ready && !linker_ready,
+                enabled && !linker_ready,
                 self.deps_running == Some(InstallTarget::Linker),
-                if linker_ready {
-                    "Native linker is already installed"
-                } else if rustc_ready {
-                    "Install the linker/build tools needed by rustc (MinGW, MSVC Build Tools, or system cc)"
-                } else {
-                    "Install rustc first so j2n can choose the matching linker"
-                },
-            ) {
-                self.start_install_deps(InstallTarget::Linker);
-            }
+                if linker_ready { "Native linker detected (path can be overridden)" } else { "Install or enter the linker/compiler used by rustc" },
+            );
+            if linker_changed { self.refresh_deps_status(); }
+            if install_linker { self.start_install_deps(InstallTarget::Linker); }
             if let Some((ok, message)) = &self.deps_message {
                 if *ok {
                     ui.colored_label(egui::Color32::from_rgb(60, 170, 80), message);

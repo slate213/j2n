@@ -26,15 +26,30 @@ impl DependencyStatus {
     }
 }
 
-pub fn status(explicit_rustc: Option<&Path>) -> DependencyStatus {
+pub fn status(explicit_rustc: Option<&Path>, explicit_linker: Option<&Path>) -> DependencyStatus {
     let path = resolve_rustc(explicit_rustc.map(Path::to_path_buf));
     let host = rustc_host(&path);
-    let linker = host.as_deref().and_then(find_linker);
+    let linker = match explicit_linker {
+        Some(explicit) => resolve_linker(explicit).map(|p| p.display().to_string()),
+        None => host.as_deref().and_then(find_linker),
+    };
     DependencyStatus {
         rustc: host.as_ref().map(|_| path),
         host,
         linker,
     }
+}
+
+fn resolve_linker(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if path.components().count() == 1 {
+        if let Some(name) = path.to_str() {
+            return find_program(name);
+        }
+    }
+    None
 }
 
 fn normalize_explicit(explicit_rustc: Option<&Path>) -> Option<&Path> {
@@ -49,28 +64,33 @@ fn normalize_explicit(explicit_rustc: Option<&Path>) -> Option<&Path> {
 
 pub fn install(
     explicit_rustc: Option<&Path>,
+    explicit_linker: Option<&Path>,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     log("Checking dependencies...");
-    install_rustc(explicit_rustc, log)?;
-    install_linker(explicit_rustc, log)?;
-    log(&format!("Dependencies are ready. {}", status(normalize_explicit(explicit_rustc)).summary()));
+    install_rustc(explicit_rustc, explicit_linker, log)?;
+    install_linker(explicit_rustc, explicit_linker, log)?;
+    log(&format!(
+        "Dependencies are ready. {}",
+        status(normalize_explicit(explicit_rustc), explicit_linker).summary()
+    ));
     Ok(())
 }
 
 pub fn install_rustc(
     explicit_rustc: Option<&Path>,
+    explicit_linker: Option<&Path>,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let explicit_rustc = normalize_explicit(explicit_rustc);
-    let current = status(explicit_rustc);
+    let current = status(explicit_rustc, explicit_linker);
     if let Some(path) = &current.rustc {
         log(&format!("rustc is already available: {}", path.display()));
         return Ok(());
     }
     log("rustc was not found. Installing the Rust toolchain with rustup...");
     install_rustup(log)?;
-    let after = status(explicit_rustc);
+    let after = status(explicit_rustc, explicit_linker);
     if after.rustc.is_none() {
         return Err(
             "Rust was installed, but rustc is still not runnable. Restart j2n (or your terminal) and try again."
@@ -87,10 +107,22 @@ pub fn install_rustc(
 
 pub fn install_linker(
     explicit_rustc: Option<&Path>,
+    explicit_linker: Option<&Path>,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let explicit_rustc = normalize_explicit(explicit_rustc);
-    let current = status(explicit_rustc);
+    if explicit_linker.is_some() {
+        let current = status(explicit_rustc, explicit_linker);
+        if let Some(linker) = &current.linker {
+            log(&format!("Native linker is already available: {}", linker));
+            return Ok(());
+        }
+        return Err(format!(
+            "Native linker path not found or not executable: {}",
+            explicit_linker.unwrap().display()
+        ));
+    }
+    let current = status(explicit_rustc, None);
     let host = current.host.clone().ok_or_else(|| {
         "Install rustc first so j2n can determine which native linker to install.".to_string()
     })?;
@@ -103,7 +135,7 @@ pub fn install_linker(
         host
     ));
     install_linker_for_host(&host, log)?;
-    let after = status(explicit_rustc);
+    let after = status(explicit_rustc, None);
     if after.linker.is_none() {
         return Err(format!(
             "Linker installation finished, but j2n still cannot build native code: {}",

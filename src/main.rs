@@ -22,13 +22,13 @@ fn main() {
     match action {
         cli::CliAction::Help => print!("{}", cli::HELP_TEXT),
         cli::CliAction::Version => println!("j2n {}", env!("CARGO_PKG_VERSION")),
-        cli::CliAction::InstallDeps => {
+        cli::CliAction::InstallDeps { rustc, linker } => {
             use std::io::Write;
             let mut log = |line: &str| {
                 println!("{}", line);
                 let _ = std::io::stdout().flush();
             };
-            if let Err(e) = deps::install(None, &mut log) {
+            if let Err(e) = deps::install(rustc.as_deref(), linker.as_deref(), &mut log) {
                 eprintln!("error: {}", e);
                 std::process::exit(1);
             }
