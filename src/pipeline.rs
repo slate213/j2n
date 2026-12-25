@@ -1037,7 +1037,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     target_lib = lib_name.clone();
 
     log(&format!("Rust host target: {} (library {})", host, lib_name));
-    let compile_flags = "opt-level=2 strip=debuginfo";
+    let compile_flags = "opt-level=2 debuginfo=0 strip=debuginfo";
     let mut key_hasher = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut key_hasher);
     vv_text.hash(&mut key_hasher);
@@ -1075,6 +1075,8 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             .arg("--crate-type=cdylib")
             .arg("-C")
             .arg("opt-level=2")
+            .arg("-C")
+            .arg("debuginfo=0")
             .arg("-C")
             .arg("strip=debuginfo")
             .arg(&src_path)
