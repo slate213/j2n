@@ -18,6 +18,7 @@ pub struct MethodTranslator<'a> {
     is_static: bool,
     pc_map: HashMap<usize, u32>,
     exceptions: Vec<(u16, u16, u32, Option<Vec<u8>>)>,
+    has_handlers: bool,
     exc_state: u32,
     fall_state: u32,
     pc: usize,
@@ -183,6 +184,7 @@ fn translate_body(
         md,
         is_static,
         pc_map,
+        has_handlers: !exceptions.is_empty(),
         exceptions,
         exc_state,
         fall_state,
@@ -243,6 +245,11 @@ impl<'a> MethodTranslator<'a> {
     }
 
     fn exc_transition(&mut self, pc: usize) {
+        if !self.has_handlers {
+            let ret = self.default_return();
+            self.b.push_str(ret);
+            return;
+        }
         let _ = write!(
             self.b,
             "exc_off = {}u32; state = {}u32; continue 'exec;",
@@ -258,6 +265,11 @@ impl<'a> MethodTranslator<'a> {
     }
 
     fn null_check(&mut self, var: &str) {
+        if !self.has_handlers {
+            let ret = self.default_return();
+            let _ = write!(self.b, "if {}.is_null() {{ throw_npe(env); {} }}\n", var, ret);
+            return;
+        }
         let _ = write!(
             self.b,
             "if {}.is_null() {{ throw_npe(env); exc_off = {}u32; state = {}u32; continue 'exec; }}\n",
@@ -340,7 +352,9 @@ impl<'a> MethodTranslator<'a> {
         );
         self.line("    let mut sp: usize = 0;");
         self.line("    let mut state: u32 = 0;");
-        self.line("    let mut exc_off: u32 = 0;");
+        if self.has_handlers {
+            self.line("    let mut exc_off: u32 = 0;");
+        }
         for l in init.lines() {
             let _ = writeln!(self.b, "    {}", l);
         }
@@ -427,7 +441,9 @@ impl<'a> MethodTranslator<'a> {
             }
             self.line("            }");
         }
-        self.gen_exc_arm();
+        if self.has_handlers {
+            self.gen_exc_arm();
+        }
         let _ = writeln!(self.b, "            {}u32 => {{", self.fall_state);
         let _ = writeln!(self.b, "                {}", self.default_return());
         self.line("            }");

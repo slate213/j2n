@@ -733,6 +733,110 @@ fn write_cache_file(cache_path: &Path, lib_path: &Path) {
     }
 }
 
+fn replace_push_v(src: &str) -> String {
+    const PREFIX: &str = "push_v(&mut stack, &mut sp, ";
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(pos) = rest.find(PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + PREFIX.len()..];
+        let mut depth = 0usize;
+        let mut end = None;
+        for (idx, ch) in after.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        end = Some(idx);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end {
+            if after[end..].starts_with(");") {
+                out.push_str("stack[sp] = ");
+                out.push_str(&after[..end]);
+                out.push_str("; sp += 1;");
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
+        out.push_str(PREFIX);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn intern_byte_literals(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 1024);
+    let mut pool: Vec<String> = Vec::new();
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let mut rest = src;
+    while let Some(pos) = rest.find("b\"") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let mut escaped = false;
+        let mut end = None;
+        for (idx, ch) in after[2..].char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end = Some(idx + 2);
+                break;
+            }
+        }
+        if let Some(end) = end {
+            let lit = &after[..end];
+            let next = &after[end + 1..];
+            let next_alnum = next
+                .chars()
+                .next()
+                .map_or(false, |c| c.is_alphanumeric() || c == '_');
+            if next_alnum {
+                out.push_str(lit);
+                out.push('"');
+                rest = next;
+                continue;
+            }
+            let id = *ids.entry(lit.to_string()).or_insert_with(|| {
+                pool.push(lit.to_string());
+                pool.len() - 1
+            });
+            if !next.starts_with('.') {
+                out.push_str(&format!("S{}", id));
+            } else {
+                out.push_str(lit);
+                out.push('"');
+            }
+            rest = next;
+        } else {
+            out.push_str("b\"");
+            rest = &after[2..];
+        }
+    }
+    out.push_str(rest);
+    let mut header = String::new();
+    for (i, lit) in pool.iter().enumerate() {
+        let _ = writeln!(header, "static S{}: &[u8] = {}\";", i, lit);
+    }
+    header.push_str(&out);
+    header
+}
+
+fn compact_generated_rust(src: &str) -> String {
+    let src = replace_push_v(src);
+    let src = src.replace("pop_v(&mut stack, &mut sp)", "{ sp -= 1; stack[sp] }");
+    let src = src.replace("*top_v(&stack, sp)", "stack[sp - 1]");
+    let src = src.replace("top_v(&stack, sp)", "&stack[sp - 1]");
+    intern_byte_literals(&src)
+}
+
 fn write_phases_report(body: &mut String, phases: &PhaseTimings) {
     let _ = writeln!(body, "{}", phases.report());
 }
@@ -1235,11 +1339,13 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         "unsafe fn clinit_dispatch(_env: *mut JniEnv, _owner: &[u8], _cls: jclass) {}",
         &dispatch_code,
     );
-    source.push_str(&guard_code);
+    let mut generated = guard_code;
     for f in &rust_functions {
-        source.push_str(f);
-        source.push('\n');
+        generated.push_str(f);
+        generated.push('\n');
     }
+    let generated = compact_generated_rust(&generated);
+    source.push_str(&generated);
     log(&format!(
         "Writing generated Rust source: {} ({} methods, {} bytes)",
         src_path.display(),
@@ -1278,7 +1384,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     target_lib = lib_name.clone();
 
     log(&format!("Rust host target: {} (library {})", host, lib_name));
-    let compile_flags = "opt-level=2 debuginfo=0 strip=debuginfo";
+    let compile_flags = "opt-level=0 codegen-units=16 panic=abort debuginfo=0 strip=debuginfo -Wl,--strip-all";
     let mut key_hasher = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut key_hasher);
     RUNTIME.hash(&mut key_hasher);
@@ -1323,19 +1429,28 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             rustc_path.display()
         ));
         let compile_start = Instant::now();
-        let compile = rustc_command(&rustc_path, &host, opts.linker.as_deref())
-            .arg("--edition=2021")
-            .arg("--crate-type=cdylib")
-            .arg("-C")
-            .arg("opt-level=2")
-            .arg("-C")
-            .arg("debuginfo=0")
-            .arg("-C")
-            .arg("strip=debuginfo")
-            .arg(&src_path)
-            .arg("-o")
-            .arg(&lib_path)
-            .output()
+    let mut compile_cmd = rustc_command(&rustc_path, &host, opts.linker.as_deref());
+    compile_cmd
+        .arg("--edition=2021")
+        .arg("--crate-type=cdylib")
+        .arg("-C")
+        .arg("opt-level=0")
+        .arg("-C")
+        .arg("codegen-units=16")
+        .arg("-C")
+        .arg("panic=abort")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg("-C")
+        .arg("strip=debuginfo");
+    if !host.to_ascii_lowercase().contains("msvc") {
+        compile_cmd.arg("-C").arg("link-arg=-Wl,--strip-all");
+    }
+    let compile = compile_cmd
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&lib_path)
+        .output()
             .map_err(|e| format!("failed to run rustc '{}': {}", rustc_path.display(), e))?;
         if !compile.status.success() {
             let stdout = String::from_utf8_lossy(&compile.stdout);
@@ -1508,6 +1623,16 @@ mod tests {
         std::env::set_var("J2N_CACHE_DIR", "C:\\j2n-test-cache");
         assert_eq!(cache_dir(), PathBuf::from("C:\\j2n-test-cache"));
         std::env::remove_var("J2N_CACHE_DIR");
+    }
+
+    #[test]
+    fn compact_generated_rust_inlines_and_interns() {
+        let src = "push_v(&mut stack, &mut sp, locals[0]);\nlet _x = vr(pop_v(&mut stack, &mut sp));\nlet _c = find_class(env, b\"java/lang/Object\\0\");\nlet _c = find_class(env, b\"java/lang/Object\\0\");\n";
+        let out = compact_generated_rust(src);
+        assert!(out.contains("stack[sp] = locals[0]; sp += 1;"));
+        assert!(out.contains("{ sp -= 1; stack[sp] }"));
+        assert_eq!(out.matches("static S0: &[u8] = b\"java/lang/Object\\0\";").count(), 1);
+        assert_eq!(out.matches("find_class(env, S0)").count(), 2);
     }
 
     #[test]
