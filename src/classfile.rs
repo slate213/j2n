@@ -110,6 +110,10 @@ impl<'a> Reader<'a> {
         Reader { data, pos: 0 }
     }
 
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
     fn need(&self, n: usize) -> Result<(), String> {
         if self.pos + n > self.data.len() {
             Err(format!(

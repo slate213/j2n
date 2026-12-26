@@ -7,6 +7,7 @@ const ACC_PUBLIC: u16 = 0x0001;
 use crate::descriptor::{hidden_descriptor, parse_method_descriptor};
 use crate::filter::MethodFilter;
 use crate::loader::{embedded_loader, plain_loader};
+use crate::obfuscate::{obfuscate_jar, ObfuscateOptions};
 use crate::runtime_rs::RUNTIME;
 use crate::translate::{
     jni_symbol, translate_constructor_body, translate_helper_body, translate_method,
@@ -39,6 +40,10 @@ pub struct Options {
     pub linker: Option<PathBuf>,
     pub no_cache: bool,
     pub debug_report: bool,
+    pub obfuscate_classes: bool,
+    pub obfuscate_methods: bool,
+    pub obfuscate_fields: bool,
+    pub strip_debug: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -1124,7 +1129,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         opts.blacklist.as_deref().unwrap_or("none"),
         if opts.annotations { "on" } else { "off" }
     ));
-    let filter = MethodFilter::from_patterns(opts.blacklist.as_deref(), opts.annotations);
+    let mut filter = MethodFilter::from_patterns(opts.blacklist.as_deref(), opts.annotations);
 
     log(&format!("Reading input jar: {}", opts.jar.display()));
     let input_file = File::open(&opts.jar)
@@ -1181,11 +1186,26 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         }
         entries.push((name, data));
     }
-    let original_main = entries
+    let mut original_main = entries
         .iter()
         .find(|(name, _)| name == "META-INF/MANIFEST.MF")
         .and_then(|(_, data)| manifest_main(data))
         .filter(|m| m != "dev/j2n/Loader");
+    let obf_opts = ObfuscateOptions {
+        classes: opts.obfuscate_classes,
+        fields: opts.obfuscate_fields,
+        methods: opts.obfuscate_methods,
+        strip_debug: opts.strip_debug,
+    };
+    if obf_opts.any() {
+        log("Obfuscating classes");
+        let obf = obfuscate_jar(&mut entries, &obf_opts)?;
+        filter.original_names = obf.original_names;
+        filter.original_methods = obf.original_methods;
+        if obf.main_class.is_some() {
+            original_main = obf.main_class;
+        }
+    }
     phases.jar_read = started.elapsed().as_secs_f64();
     let analysis_start = Instant::now();
 
@@ -1716,6 +1736,10 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         let _ = writeln!(body, "embedded_native_name: {}", embedded_lib_name);
         let _ = writeln!(body, "plain_lib_name: {}", opts.plain_lib_name.as_deref().unwrap_or("<embedded>"));
         let _ = writeln!(body, "blacklist: {}", opts.blacklist.as_deref().unwrap_or("<none>"));
+        let _ = writeln!(body, "obfuscate_classes: {}", opts.obfuscate_classes);
+        let _ = writeln!(body, "obfuscate_methods: {}", opts.obfuscate_methods);
+        let _ = writeln!(body, "obfuscate_fields: {}", opts.obfuscate_fields);
+        let _ = writeln!(body, "strip_debug: {}", opts.strip_debug);
         let _ = writeln!(body, "converted_methods: {}", converted_methods);
         let _ = writeln!(body, "converted_classes: {}", converted_classes);
         let _ = writeln!(body, "skipped_methods: {}", skipped_methods);

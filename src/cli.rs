@@ -36,6 +36,12 @@ OPTIONS:
         --embedded-native-name <NAME>
                                 File name for the embedded native library
                                 (default: <arch>-<os>.<ext>, e.g. x64-windows.dll)
+OBFUSCATION:
+        --obfuscate-classes     Rename classes to random 2-letter names
+        --obfuscate-methods     Rename methods to random 2-letter names
+        --obfuscate-fields      Rename fields to random 2-letter names
+        --strip-debug           Strip debug/source attributes (SourceFile,
+                                LineNumberTable, LocalVariableTable, ...)
         --plain-lib-name <NAME> Use System.loadLibrary(NAME) instead of extracting
                                 the native library; copies the library to the
                                 output directory
@@ -72,6 +78,10 @@ struct Parsed {
     rustc: Option<PathBuf>,
     linker: Option<PathBuf>,
     no_cache: bool,
+    obfuscate_classes: bool,
+    obfuscate_methods: bool,
+    obfuscate_fields: bool,
+    strip_debug: bool,
     gui: bool,
     install_deps: bool,
 }
@@ -169,6 +179,10 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
                 p.plain_lib_name = Some(v);
             }
             "--no-cache" => p.no_cache = true,
+            "--obfuscate-classes" => p.obfuscate_classes = true,
+            "--obfuscate-methods" => p.obfuscate_methods = true,
+            "--obfuscate-fields" => p.obfuscate_fields = true,
+            "--strip-debug" => p.strip_debug = true,
             "--rustc" => {
                 let v = take_value(name, inline, args, &mut i)?;
                 p.rustc = Some(PathBuf::from(v));
@@ -195,6 +209,10 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
         linker: p.linker.clone(),
         no_cache: p.no_cache,
         debug_report: p.debug_report,
+        obfuscate_classes: p.obfuscate_classes,
+        obfuscate_methods: p.obfuscate_methods,
+        obfuscate_fields: p.obfuscate_fields,
+        strip_debug: p.strip_debug,
     };
 
     if p.install_deps || install_command {

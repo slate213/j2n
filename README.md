@@ -24,6 +24,7 @@ This project was developed with reference to and inspired by [native-obfuscator]
 - [x] Automatic `dev.j2n.Loader` class generation (no external loader assets)
 - [x] Dependency check and installer (`j2n install-deps` or the GUI button)
 - [x] Native library compilation cache for fast repeated conversions
+- [x] Non-recoverable two-letter obfuscation for classes, methods, and fields, plus debug-info stripping
 
 ## Usage
 
@@ -39,6 +40,10 @@ j2n --gui [OPTIONS]
 | `-a, --annotations` | Convert methods annotated `@Native` and, in `@Native` classes, methods not annotated `@NotNative` |
 | `--custom-lib-dir <DIR>` | Directory inside the jar for the native library (dots create nested folders, default `native0`) |
 | `--embedded-native-name <NAME>` | File name for the embedded native library (default `<arch>-<os>.<ext>`, e.g. `x64-windows.dll`) |
+| `--obfuscate-classes` | Rename classes to random 2-letter names and delete all references |
+| `--obfuscate-methods` | Rename methods to random 2-letter names and delete all references |
+| `--obfuscate-fields` | Rename fields to random 2-letter names and delete all references |
+| `--strip-debug` | Strip `SourceFile`, `SourceDebugExtension`, `LineNumberTable`, `LocalVariableTable`, `LocalVariableTypeTable`, and other debug attributes |
 | `--plain-lib-name <NAME>` | Use `System.loadLibrary(NAME)` and copy the library to the output directory instead of embedding/extracting it |
 | `--keep-sources` | Keep generated Rust source and native library in `<outputDirectory>/j2n-gen` |
 | `--debug-report` | Write `j2n-debug.txt` (options, target, timing, counts) to the output directory |
@@ -54,6 +59,8 @@ j2n --gui [OPTIONS]
 | `-V, --version` | Show version |
 
 The blacklist is a space-separated list of class patterns, for example `com.example.* com.example.Main`. Dots are treated as package separators, so `com.example.*` matches `com/example/MyClass` and `com.example.main` matches `com/example/main`. `*` matches within one package segment, `**` matches any characters. When `-a` is set, annotations are applied on top of the blacklist: a method is converted if it is annotated `@Native`, or if its class is annotated `@Native` and the method is not annotated `@NotNative`. Methods that cannot be converted (for example `invokedynamic`, `jsr`/`ret`, or constructors with complex code before `super`/`this`) stay as normal Java bytecode so the output jar remains runnable.
+
+Obfuscation runs after blacklist matching and before JNI translation, so generated native symbols, field/method lookups, class paths, and the loader's main-class call all use the obfuscated names. Names are random two-letter identifiers chosen per run; no seed or mapping is written. Known JVM overrides (`<init>`, `<clinit>`, `main`, `toString`, `hashCode`, `equals`, etc.), classes/members referenced from outside the jar, and the generated `dev.j2n.Loader` are kept intact.
 
 ## How It Works
 

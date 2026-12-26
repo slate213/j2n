@@ -165,6 +165,10 @@ pub struct App {
     plain_lib_name: String,
     keep_sources: bool,
     debug_report: bool,
+    obfuscate_classes: bool,
+    obfuscate_methods: bool,
+    obfuscate_fields: bool,
+    strip_debug: bool,
     rustc: String,
     linker: String,
     logs: Vec<String>,
@@ -188,6 +192,10 @@ impl App {
             plain_lib_name: String::new(),
             keep_sources: false,
             debug_report: false,
+            obfuscate_classes: false,
+            obfuscate_methods: false,
+            obfuscate_fields: false,
+            strip_debug: false,
             rustc: String::new(),
             linker: String::new(),
             logs: Vec::new(),
@@ -209,6 +217,10 @@ impl App {
             app.plain_lib_name = o.plain_lib_name.unwrap_or_default();
             app.keep_sources = o.keep_sources;
             app.debug_report = o.debug_report;
+            app.obfuscate_classes = o.obfuscate_classes;
+            app.obfuscate_methods = o.obfuscate_methods;
+            app.obfuscate_fields = o.obfuscate_fields;
+            app.strip_debug = o.strip_debug;
             if let Some(p) = o.rustc {
                 app.rustc = p.to_string_lossy().into_owned();
             }
@@ -340,6 +352,10 @@ impl App {
             linker: Self::opt_path(&self.linker),
             no_cache: false,
             debug_report: self.debug_report,
+            obfuscate_classes: self.obfuscate_classes,
+            obfuscate_methods: self.obfuscate_methods,
+            obfuscate_fields: self.obfuscate_fields,
+            strip_debug: self.strip_debug,
         };
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -542,6 +558,21 @@ impl eframe::App for App {
                 PickKind::None,
                 "Use System.loadLibrary(NAME) and copy the native library to the output directory",
             );
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.strong("Obfuscation");
+            ui.horizontal(|ui| {
+                ui.label("Class Obfuscation");
+                ui.add_enabled(enabled, egui::Checkbox::new(&mut self.obfuscate_fields, "Field"))
+                    .on_hover_text("Rename fields to random 2-letter names and delete all references");
+                ui.add_enabled(enabled, egui::Checkbox::new(&mut self.obfuscate_methods, "Method"))
+                    .on_hover_text("Rename methods to random 2-letter names and delete all references");
+                ui.add_enabled(enabled, egui::Checkbox::new(&mut self.obfuscate_classes, "Class"))
+                    .on_hover_text("Rename classes to random 2-letter names and delete all references");
+                ui.add_enabled(enabled, egui::Checkbox::new(&mut self.strip_debug, "Strip debug info"))
+                    .on_hover_text("Remove SourceFile, LineNumberTable, LocalVariableTable, and other debug attributes");
+            });
             ui.add_space(4.0);
             ui.separator();
             ui.add_space(2.0);

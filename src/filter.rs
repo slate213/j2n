@@ -1,4 +1,5 @@
 use crate::classfile::{annotation_attrs_class, member_annotations, ClassFile, Member};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -134,6 +135,8 @@ mod tests {
 pub struct MethodFilter {
     pub blacklist: Vec<Entry>,
     pub annotations: bool,
+    pub original_names: HashMap<Vec<u8>, Vec<u8>>,
+    pub original_methods: HashMap<(Vec<u8>, Vec<u8>), Vec<u8>>,
 }
 
 impl MethodFilter {
@@ -141,6 +144,7 @@ impl MethodFilter {
         let mut f = MethodFilter {
             blacklist: Vec::new(),
             annotations,
+            ..Default::default()
         };
         if let Some(text) = blacklist {
             for token in text.split_whitespace() {
@@ -158,11 +162,23 @@ impl MethodFilter {
     }
 
     pub fn should_convert(&self, class: &ClassFile, method: &Member) -> bool {
-        let class_name = match std::str::from_utf8(class.class_name().unwrap_or(b"")) {
+        let current_class = class.class_name().unwrap_or(b"");
+        let class_bytes = self
+            .original_names
+            .get(current_class)
+            .map(|v| v.as_slice())
+            .unwrap_or(current_class);
+        let class_name = match std::str::from_utf8(class_bytes) {
             Ok(s) => s,
             Err(_) => return false,
         };
-        let method_name = match std::str::from_utf8(class.member_name(method).unwrap_or(b"")) {
+        let current_method = class.member_name(method).unwrap_or(b"");
+        let method_bytes = self
+            .original_methods
+            .get(&(current_class.to_vec(), current_method.to_vec()))
+            .map(|v| v.as_slice())
+            .unwrap_or(current_method);
+        let method_name = match std::str::from_utf8(method_bytes) {
             Ok(s) => s,
             Err(_) => return false,
         };

@@ -6,6 +6,7 @@ mod descriptor;
 mod filter;
 mod gui;
 mod loader;
+mod obfuscate;
 mod pipeline;
 mod runtime_rs;
 mod settings;
