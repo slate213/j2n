@@ -1,6 +1,4 @@
 use crate::classfile::{annotation_attrs_class, member_annotations, ClassFile, Member};
-use std::fs;
-use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -112,43 +110,51 @@ fn wildcard_rec(p: &[u8], t: &[u8]) -> bool {
     !t.is_empty() && p[0] == t[0] && wildcard_rec(&p[1..], &t[1..])
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blacklist_patterns_split_on_whitespace() {
+        let f = MethodFilter::from_patterns(Some("com.example.* com.example.main"), false);
+        assert!(f.is_blacklisted("com/example/Foo", "m", "()V"));
+        assert!(f.is_blacklisted("com/example/main", "m", "()V"));
+        assert!(!f.is_blacklisted("com/example/sub/Foo", "m", "()V"));
+        assert!(!f.is_blacklisted("org/example/Foo", "m", "()V"));
+    }
+
+    #[test]
+    fn blacklist_patterns_accept_slashes() {
+        let f = MethodFilter::from_patterns(Some("com/example/**"), false);
+        assert!(f.is_blacklisted("com/example/sub/Foo", "m", "()V"));
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MethodFilter {
-    pub whitelist: Vec<Entry>,
     pub blacklist: Vec<Entry>,
     pub annotations: bool,
 }
 
 impl MethodFilter {
-    pub fn from_files(
-        whitelist: Option<&Path>,
-        blacklist: Option<&Path>,
-        annotations: bool,
-    ) -> Result<Self, String> {
+    pub fn from_patterns(blacklist: Option<&str>, annotations: bool) -> Self {
         let mut f = MethodFilter {
-            whitelist: Vec::new(),
             blacklist: Vec::new(),
             annotations,
         };
-        if let Some(p) = whitelist {
-            let text = fs::read_to_string(p)
-                .map_err(|e| format!("failed to read whitelist {}: {}", p.display(), e))?;
-            f.whitelist = parse_entries(&text);
+        if let Some(text) = blacklist {
+            for token in text.split_whitespace() {
+                let normalized = token.replace('.', "/");
+                if let Some(e) = Entry::parse(&normalized) {
+                    f.blacklist.push(e);
+                }
+            }
         }
-        if let Some(p) = blacklist {
-            let text = fs::read_to_string(p)
-                .map_err(|e| format!("failed to read blacklist {}: {}", p.display(), e))?;
-            f.blacklist = parse_entries(&text);
-        }
-        Ok(f)
+        f
     }
 
     pub fn is_blacklisted(&self, class: &str, method: &str, desc: &str) -> bool {
         self.blacklist.iter().any(|e| e.matches(class, method, desc))
-    }
-
-    pub fn is_whitelisted(&self, class: &str, method: &str, desc: &str) -> bool {
-        self.whitelist.iter().any(|e| e.matches(class, method, desc))
     }
 
     pub fn should_convert(&self, class: &ClassFile, method: &Member) -> bool {
@@ -167,9 +173,6 @@ impl MethodFilter {
         if self.is_blacklisted(class_name, method_name, desc) {
             return false;
         }
-        if !self.whitelist.is_empty() && !self.is_whitelisted(class_name, method_name, desc) {
-            return false;
-        }
         if self.annotations {
             let method_anns = member_annotations(class, method);
             if method_anns.iter().any(|d| d.ends_with("/Native;")) {
@@ -185,8 +188,4 @@ impl MethodFilter {
         }
         true
     }
-}
-
-fn parse_entries(text: &str) -> Vec<Entry> {
-    text.lines().filter_map(Entry::parse).collect()
 }

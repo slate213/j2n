@@ -18,7 +18,7 @@ This project was developed with reference to and inspired by [native-obfuscator]
 - [x] Native shared library generation
 - [x] Java method transformation
 - [x] Cross-platform compilation (target follows the selected `rustc` host triple)
-- [x] Whitelist, blacklist and annotation-based method filtering
+- [x] Blacklist and annotation-based method filtering
 - [x] Modular jar support (`module-info.class` includes the minimal loader package)
 - [x] GUI (`--gui`, always included) with file/folder pickers, drag-and-drop, dependency installation, and CLI parity in a single binary
 - [x] Automatic `dev.j2n.Loader` class generation (no external loader assets)
@@ -35,10 +35,10 @@ j2n --gui [OPTIONS]
 
 | Option | Description |
 |:---|:---|
-| `-w, --white-list <FILE>` | Only convert methods listed in `FILE` |
-| `-b, --black-list <FILE>` | Never convert methods listed in `FILE` |
+| `-b, --black-list <PATTERNS>` | Never convert classes matching space-separated patterns (e.g. `com.example.* com.example.Main`) |
 | `-a, --annotations` | Convert methods annotated `@Native` and, in `@Native` classes, methods not annotated `@NotNative` |
-| `--custom-lib-dir <DIR>` | Directory inside the jar for the native library (default `native0`) |
+| `--custom-lib-dir <DIR>` | Directory inside the jar for the native library (dots create nested folders, default `native0`) |
+| `--embedded-native-name <NAME>` | File name for the embedded native library (default `<arch>-<os>.<ext>`, e.g. `x64-windows.dll`) |
 | `--plain-lib-name <NAME>` | Use `System.loadLibrary(NAME)` and copy the library to the output directory instead of embedding/extracting it |
 | `--keep-sources` | Keep generated Rust source and native library in `<outputDirectory>/j2n-gen` |
 | `--debug-report` | Write `j2n-debug.txt` (options, target, timing, counts) to the output directory |
@@ -53,16 +53,7 @@ j2n --gui [OPTIONS]
 | `-h, --help` | Show help |
 | `-V, --version` | Show version |
 
-Filter files contain one entry per line:
-
-```text
-com/example/MyClass
-com/example/MyClass#method
-com/example/MyClass#method!(I)V
-com/example/*#get**
-```
-
-`*` matches within one package segment, `**` matches any characters. Blacklist entries take priority over whitelist entries. When `-a` is set, annotations are applied on top of the list filters: a method is converted if it is annotated `@Native`, or if its class is annotated `@Native` and the method is not annotated `@NotNative`. Methods that cannot be converted (for example `invokedynamic`, `jsr`/`ret`, or constructors with complex code before `super`/`this`) stay as normal Java bytecode so the output jar remains runnable.
+The blacklist is a space-separated list of class patterns, for example `com.example.* com.example.Main`. Dots are treated as package separators, so `com.example.*` matches `com/example/MyClass` and `com.example.main` matches `com/example/main`. `*` matches within one package segment, `**` matches any characters. When `-a` is set, annotations are applied on top of the blacklist: a method is converted if it is annotated `@Native`, or if its class is annotated `@Native` and the method is not annotated `@NotNative`. Methods that cannot be converted (for example `invokedynamic`, `jsr`/`ret`, or constructors with complex code before `super`/`this`) stay as normal Java bytecode so the output jar remains runnable.
 
 ## How It Works
 

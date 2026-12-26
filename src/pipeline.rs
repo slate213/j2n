@@ -29,10 +29,10 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 pub struct Options {
     pub jar: PathBuf,
     pub output: PathBuf,
-    pub whitelist: Option<PathBuf>,
-    pub blacklist: Option<PathBuf>,
+    pub blacklist: Option<String>,
     pub annotations: bool,
     pub custom_lib_dir: Option<String>,
+    pub embedded_native_name: Option<String>,
     pub plain_lib_name: Option<String>,
     pub keep_sources: bool,
     pub rustc: Option<PathBuf>,
@@ -1120,22 +1120,11 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     }
 
     log(&format!(
-        "Loading method filters (whitelist: {}, blacklist: {}, annotations: {})",
-        opts.whitelist
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "none".to_string()),
-        opts.blacklist
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "none".to_string()),
+        "Loading method filters (blacklist: {}, annotations: {})",
+        opts.blacklist.as_deref().unwrap_or("none"),
         if opts.annotations { "on" } else { "off" }
     ));
-    let filter = MethodFilter::from_files(
-        opts.whitelist.as_deref(),
-        opts.blacklist.as_deref(),
-        opts.annotations,
-    )?;
+    let filter = MethodFilter::from_patterns(opts.blacklist.as_deref(), opts.annotations);
 
     log(&format!("Reading input jar: {}", opts.jar.display()));
     let input_file = File::open(&opts.jar)
@@ -1523,11 +1512,18 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         .to_string();
     let (arch, os_name, ext) = host_info(&host)?;
     let lib_name = format!("{}-{}.{}", arch, os_name, ext);
+    let embedded_lib_name = opts
+        .embedded_native_name
+        .as_deref()
+        .map(|s| s.trim().replace('\\', "/"))
+        .map(|s| s.rsplit('/').next().unwrap_or("").to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| lib_name.clone());
     let lib_path = build_dir.join(&lib_name);
     target_host = host.clone();
-    target_lib = lib_name.clone();
+    target_lib = embedded_lib_name.clone();
 
-    log(&format!("Rust host target: {} (library {})", host, lib_name));
+    log(&format!("Rust host target: {} (library {})", host, embedded_lib_name));
     let compile_flags = "opt-level=0 codegen-units=16 panic=abort debuginfo=0 strip=debuginfo -Wl,--strip-all";
     let mut key_hasher = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut key_hasher);
@@ -1658,12 +1654,19 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         let dir = opts
             .custom_lib_dir
             .as_deref()
-            .map(|s| s.replace('\\', "/"))
-            .map(|s| s.trim_matches('/').to_string())
+            .map(|s| {
+                s.split(|c| c == '/' || c == '\\' || c == '.')
+                    .filter(|seg| !seg.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "native0".to_string());
-        let lib_entry = format!("{}/{}", dir, lib_name);
-        let suffix = format!(".{}", ext);
+        let lib_entry = format!("{}/{}", dir, embedded_lib_name);
+        let suffix = Path::new(&embedded_lib_name)
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_else(|| format!(".{}", ext));
         log(&format!("Embedding native library at jar entry {}", lib_entry));
         extra.push((lib_entry.clone(), lib_bytes));
         embedded_loader(&lib_entry, &suffix, original_main.as_deref())
@@ -1710,9 +1713,9 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         let _ = writeln!(body, "annotations: {}", opts.annotations);
         let _ = writeln!(body, "keep_sources: {}", opts.keep_sources);
         let _ = writeln!(body, "custom_lib_dir: {}", opts.custom_lib_dir.as_deref().unwrap_or("<default>"));
+        let _ = writeln!(body, "embedded_native_name: {}", embedded_lib_name);
         let _ = writeln!(body, "plain_lib_name: {}", opts.plain_lib_name.as_deref().unwrap_or("<embedded>"));
-        let _ = writeln!(body, "whitelist: {}", opts.whitelist.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<none>".to_string()));
-        let _ = writeln!(body, "blacklist: {}", opts.blacklist.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<none>".to_string()));
+        let _ = writeln!(body, "blacklist: {}", opts.blacklist.as_deref().unwrap_or("<none>"));
         let _ = writeln!(body, "converted_methods: {}", converted_methods);
         let _ = writeln!(body, "converted_classes: {}", converted_classes);
         let _ = writeln!(body, "skipped_methods: {}", skipped_methods);

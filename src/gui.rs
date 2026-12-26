@@ -158,10 +158,10 @@ fn dep_row(
 pub struct App {
     jar: String,
     output: String,
-    whitelist: String,
     blacklist: String,
     annotations: bool,
     custom_lib_dir: String,
+    embedded_native_name: String,
     plain_lib_name: String,
     keep_sources: bool,
     debug_report: bool,
@@ -181,10 +181,10 @@ impl App {
         let mut app = App {
             jar: String::new(),
             output: String::new(),
-            whitelist: String::new(),
             blacklist: String::new(),
             annotations: false,
             custom_lib_dir: String::new(),
+            embedded_native_name: String::new(),
             plain_lib_name: String::new(),
             keep_sources: false,
             debug_report: false,
@@ -202,14 +202,10 @@ impl App {
         if let Some(o) = prefill {
             app.jar = o.jar.to_string_lossy().into_owned();
             app.output = o.output.to_string_lossy().into_owned();
-            if let Some(p) = o.whitelist {
-                app.whitelist = p.to_string_lossy().into_owned();
-            }
-            if let Some(p) = o.blacklist {
-                app.blacklist = p.to_string_lossy().into_owned();
-            }
+            app.blacklist = o.blacklist.unwrap_or_default();
             app.annotations = o.annotations;
             app.custom_lib_dir = o.custom_lib_dir.unwrap_or_default();
+            app.embedded_native_name = o.embedded_native_name.unwrap_or_default();
             app.plain_lib_name = o.plain_lib_name.unwrap_or_default();
             app.keep_sources = o.keep_sources;
             app.debug_report = o.debug_report;
@@ -334,10 +330,10 @@ impl App {
         let opts = Options {
             jar,
             output,
-            whitelist: Self::opt_path(&self.whitelist),
-            blacklist: Self::opt_path(&self.blacklist),
+            blacklist: Self::opt_string(&self.blacklist),
             annotations: self.annotations,
             custom_lib_dir: Self::opt_string(&self.custom_lib_dir),
+            embedded_native_name: Self::opt_string(&self.embedded_native_name),
             plain_lib_name: Self::opt_string(&self.plain_lib_name),
             keep_sources: self.keep_sources,
             rustc: Self::opt_path(&self.rustc),
@@ -497,21 +493,12 @@ impl eframe::App for App {
             );
             path_row(
                 ui,
-                "White-list file",
-                &mut self.whitelist,
-                "(optional)",
-                enabled,
-                PickKind::File,
-                "Only convert methods listed in this file",
-            );
-            path_row(
-                ui,
-                "Black-list file",
+                "Blacklist",
                 &mut self.blacklist,
-                "(optional)",
+                "com.example.* com.example.Main",
                 enabled,
-                PickKind::File,
-                "Never convert methods listed in this file",
+                PickKind::None,
+                "Space-separated class patterns to skip (e.g. com.example.* or com.example.Main); * stays within one package segment, ** matches anything",
             );
 
             ui.add_space(4.0);
@@ -535,7 +522,16 @@ impl eframe::App for App {
                 "native0",
                 enabled,
                 PickKind::None,
-                "Directory inside the jar for the native library (not a host folder)",
+                "Directory inside the jar for the native library (dots create nested folders, e.g. main.lib -> main/lib)",
+            );
+            path_row(
+                ui,
+                "Embedded Native name",
+                &mut self.embedded_native_name,
+                "x64-windows.dll",
+                enabled,
+                PickKind::None,
+                "Optional file name for the embedded native library inside the jar (default: <arch>-<os>.<ext>)",
             );
             path_row(
                 ui,

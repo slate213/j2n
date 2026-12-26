@@ -26,13 +26,16 @@ COMMANDS:
                                 (accepts --rustc <PATH> and --linker <PATH>)
 
 OPTIONS:
-    -w, --white-list <FILE>     Only convert methods listed in FILE
-    -b, --black-list <FILE>     Never convert methods listed in FILE
+    -b, --black-list <PATTERNS> Never convert classes matching space-separated
+                                patterns (e.g. com.example.* com.example.Main)
     -a, --annotations           With -a, convert methods annotated @Native and,
                                 in @Native classes, methods not annotated
                                 @NotNative
         --custom-lib-dir <DIR>  Directory inside the jar for the native library
-                                (default: native0)
+                                (dots create nested folders, default: native0)
+        --embedded-native-name <NAME>
+                                File name for the embedded native library
+                                (default: <arch>-<os>.<ext>, e.g. x64-windows.dll)
         --plain-lib-name <NAME> Use System.loadLibrary(NAME) instead of extracting
                                 the native library; copies the library to the
                                 output directory
@@ -51,20 +54,18 @@ OPTIONS:
     -h, --help                  Show this help
     -V, --version               Show version
 
-FILTER FILE SYNTAX (one entry per line):
-    com/example/MyClass
-    com/example/MyClass#method
-    com/example/MyClass#method!(I)V
+BLACKLIST PATTERNS (space-separated):
+    com.example.* com.example.Main
     Patterns support * (within one package segment) and ** (any characters).
-    Whitelist/blacklist filters are applied before annotations when -a is set.
+    Blacklist filters are applied before annotations when -a is set.
 ";
 
 #[derive(Default)]
 struct Parsed {
-    whitelist: Option<PathBuf>,
-    blacklist: Option<PathBuf>,
+    blacklist: Option<String>,
     annotations: bool,
     custom_lib_dir: Option<String>,
+    embedded_native_name: Option<String>,
     plain_lib_name: Option<String>,
     keep_sources: bool,
     debug_report: bool,
@@ -151,17 +152,17 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
                     }
                 }
             }
-            "-w" | "--white-list" => {
-                let v = take_value(name, inline, args, &mut i)?;
-                p.whitelist = Some(PathBuf::from(v));
-            }
             "-b" | "--black-list" => {
                 let v = take_value(name, inline, args, &mut i)?;
-                p.blacklist = Some(PathBuf::from(v));
+                p.blacklist = Some(v);
             }
             "--custom-lib-dir" => {
                 let v = take_value(name, inline, args, &mut i)?;
                 p.custom_lib_dir = Some(v);
+            }
+            "--embedded-native-name" => {
+                let v = take_value(name, inline, args, &mut i)?;
+                p.embedded_native_name = Some(v);
             }
             "--plain-lib-name" => {
                 let v = take_value(name, inline, args, &mut i)?;
@@ -184,10 +185,10 @@ pub fn parse(args: &[String]) -> Result<CliAction, String> {
     let build = |jar: PathBuf, output: PathBuf| Options {
         jar,
         output,
-        whitelist: p.whitelist.clone(),
         blacklist: p.blacklist.clone(),
         annotations: p.annotations,
         custom_lib_dir: p.custom_lib_dir.clone(),
+        embedded_native_name: p.embedded_native_name.clone(),
         plain_lib_name: p.plain_lib_name.clone(),
         keep_sources: p.keep_sources,
         rustc: p.rustc.clone(),
