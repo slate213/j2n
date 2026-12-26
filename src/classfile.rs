@@ -430,6 +430,64 @@ impl ClassFile {
         }
     }
 
+    pub fn record_components(&self) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>, String> {
+        let attr = match self
+            .attributes
+            .iter()
+            .find(|a| self.attr_name(a).map_or(false, |n| n == b"Record"))
+        {
+            Some(a) => a,
+            None => return Ok(None),
+        };
+        let mut r = Reader::new(&attr.info);
+        let count = r.u2()? as usize;
+        let mut comps = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name_idx = r.u2()?;
+            let desc_idx = r.u2()?;
+            let attrs_count = r.u2()? as usize;
+            for _ in 0..attrs_count {
+                let _name = r.u2()?;
+                let len = r.u4()? as usize;
+                let _ = r.bytes(len)?;
+            }
+            comps.push((self.cp_utf8(name_idx)?.to_vec(), self.cp_utf8(desc_idx)?.to_vec()));
+        }
+        Ok(Some(comps))
+    }
+
+    pub fn resolve_method_handle(&self, idx: u16) -> Result<(&[u8], &[u8], &[u8]), String> {
+        match self.cp.get(idx as usize) {
+            Some(Cp::MethodHandle(_, ref_idx)) => self.resolve_member_ref(*ref_idx),
+            _ => Err(format!("constant #{} is not a MethodHandle", idx)),
+        }
+    }
+
+    pub fn bootstrap_method(&self, index: u16) -> Result<(u16, Vec<u16>), String> {
+        let attr = self
+            .attributes
+            .iter()
+            .find(|a| self.attr_name(a).map_or(false, |n| n == b"BootstrapMethods"))
+            .ok_or_else(|| "missing BootstrapMethods attribute".to_string())?;
+        let mut r = Reader::new(&attr.info);
+        let count = r.u2()? as usize;
+        if index as usize >= count {
+            return Err(format!("bootstrap method index {} out of range", index));
+        }
+        for i in 0..count {
+            let ref_idx = r.u2()?;
+            let nargs = r.u2()? as usize;
+            let mut args = Vec::with_capacity(nargs);
+            for _ in 0..nargs {
+                args.push(r.u2()?);
+            }
+            if i == index as usize {
+                return Ok((ref_idx, args));
+            }
+        }
+        Err(format!("bootstrap method index {} not found", index))
+    }
+
     pub fn resolve_member_ref(&self, idx: u16) -> Result<(&[u8], &[u8], &[u8]), String> {
         let (class_idx, nat_idx) = match self.cp.get(idx as usize) {
             Some(Cp::Fieldref(c, n))
@@ -685,6 +743,87 @@ pub fn annotation_attrs_class<'a>(class: &'a ClassFile, attrs: &'a [Attribute]) 
 
 pub fn member_annotations<'a>(class: &'a ClassFile, member: &'a Member) -> Vec<&'a str> {
     annotation_attrs_class(class, &member.attributes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_class(cp: Vec<Cp>, attributes: Vec<Attribute>) -> ClassFile {
+        ClassFile {
+            minor_version: 0,
+            major_version: 61,
+            cp,
+            access_flags: 0,
+            this_class: 1,
+            super_class: 2,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes,
+        }
+    }
+
+    #[test]
+    fn bootstrap_method_reads_index() {
+        let mut info = Vec::new();
+        info.extend_from_slice(&2u16.to_be_bytes());
+        info.extend_from_slice(&3u16.to_be_bytes());
+        info.extend_from_slice(&1u16.to_be_bytes());
+        info.extend_from_slice(&4u16.to_be_bytes());
+        info.extend_from_slice(&5u16.to_be_bytes());
+        info.extend_from_slice(&0u16.to_be_bytes());
+        let cf = test_class(
+            vec![
+                Cp::Unused,
+                Cp::Utf8(b"BootstrapMethods".to_vec()),
+                Cp::Utf8(b"Class".to_vec()),
+                Cp::Utf8(b"Bootstrap".to_vec()),
+                Cp::String(5),
+                Cp::Utf8(vec![1, 2]),
+            ],
+            vec![Attribute {
+                name_index: 1,
+                info,
+            }],
+        );
+        assert_eq!(cf.bootstrap_method(0), Ok((3, vec![4])));
+        assert_eq!(cf.bootstrap_method(1), Ok((5, vec![])));
+        assert!(cf.bootstrap_method(2).is_err());
+    }
+
+    #[test]
+    fn record_components_reads_names_and_descriptors() {
+        let mut info = Vec::new();
+        info.extend_from_slice(&2u16.to_be_bytes());
+        info.extend_from_slice(&2u16.to_be_bytes());
+        info.extend_from_slice(&3u16.to_be_bytes());
+        info.extend_from_slice(&0u16.to_be_bytes());
+        info.extend_from_slice(&4u16.to_be_bytes());
+        info.extend_from_slice(&5u16.to_be_bytes());
+        info.extend_from_slice(&0u16.to_be_bytes());
+        let cf = test_class(
+            vec![
+                Cp::Unused,
+                Cp::Utf8(b"Record".to_vec()),
+                Cp::Utf8(b"x".to_vec()),
+                Cp::Utf8(b"I".to_vec()),
+                Cp::Utf8(b"y".to_vec()),
+                Cp::Utf8(b"D".to_vec()),
+            ],
+            vec![Attribute {
+                name_index: 1,
+                info,
+            }],
+        );
+        assert_eq!(
+            cf.record_components(),
+            Ok(Some(vec![
+                (b"x".to_vec(), b"I".to_vec()),
+                (b"y".to_vec(), b"D".to_vec()),
+            ]))
+        );
+    }
 }
 
 

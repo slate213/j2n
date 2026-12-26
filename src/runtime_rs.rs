@@ -91,6 +91,7 @@ const F_DeleteLocalRef: usize = 23;
 const F_NewLocalRef: usize = 25;
 const F_IsSameObject: usize = 24;
 const F_AllocObject: usize = 27;
+const F_NewObjectA: usize = 30;
 const F_IsInstanceOf: usize = 32;
 const F_GetMethodID: usize = 33;
 const F_CallObjectMethodA: usize = 36;
@@ -357,7 +358,13 @@ unsafe fn get_static_field_id(env: *mut JniEnv, cls: jclass, name: &[u8], sig: &
 unsafe fn new_string_utf_raw(env: *mut JniEnv, utf: &[u8]) -> jstring {
     type F = unsafe extern "system" fn(*mut JniEnv, *const c_char) -> jstring;
     let f = jni_fn!(env, F_NewStringUTF, F);
-    f(env, utf.as_ptr() as *const c_char)
+    if utf.last() == Some(&0) {
+        return f(env, utf.as_ptr() as *const c_char);
+    }
+    let mut buf = Vec::with_capacity(utf.len() + 1);
+    buf.extend_from_slice(utf);
+    buf.push(0);
+    f(env, buf.as_ptr() as *const c_char)
 }
 
 unsafe fn new_global_ref(env: *mut JniEnv, obj: jobject) -> jobject {
@@ -663,14 +670,35 @@ static FIELD_STORE: OnceLock<Mutex<Vec<FieldBucket>>> = OnceLock::new();
     if b.last() == Some(&0) { &b[..b.len() - 1] } else { b }
 }
 
-fn field_key(owner: &[u8], name: &[u8], sig: &[u8]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(owner.len() + name.len() + sig.len() + 2);
-    k.extend_from_slice(owner);
-    k.push(0);
-    k.extend_from_slice(name);
-    k.push(0);
-    k.extend_from_slice(sig);
-    k
+#[inline]
+fn with_field_key<R>(owner: &[u8], name: &[u8], sig: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    let owner = trim_nul(owner);
+    let name = trim_nul(name);
+    let sig = trim_nul(sig);
+    let len = owner.len() + name.len() + sig.len() + 2;
+    let mut buf = [0u8; 128];
+    if len <= buf.len() {
+        let mut p = 0;
+        buf[p..p + owner.len()].copy_from_slice(owner);
+        p += owner.len();
+        buf[p] = 0;
+        p += 1;
+        buf[p..p + name.len()].copy_from_slice(name);
+        p += name.len();
+        buf[p] = 0;
+        p += 1;
+        buf[p..p + sig.len()].copy_from_slice(sig);
+        p += sig.len();
+        f(&buf[..p])
+    } else {
+        let mut k = Vec::with_capacity(len);
+        k.extend_from_slice(owner);
+        k.push(0);
+        k.extend_from_slice(name);
+        k.push(0);
+        k.extend_from_slice(sig);
+        f(&k)
+    }
 }
 
 #[inline] fn default_v(kind: Kind) -> V {
@@ -713,8 +741,7 @@ unsafe fn field_store_get(env: *mut JniEnv, owner: jobject, key: &[u8], kind: Ki
         return default_v(kind);
     }
     let store = FIELD_STORE.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-    field_store_cleanup(env, &mut guard);
+    let guard = store.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(bucket) = guard.iter().find(|b| is_same_object(env, b.owner as jobject, owner)) {
         if let Some(cell) = bucket.cells.get(key) {
             return match cell {
@@ -745,10 +772,10 @@ unsafe fn field_store_put(env: *mut JniEnv, owner: jobject, key: &[u8], kind: Ki
     };
     let store = FIELD_STORE.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-    field_store_cleanup(env, &mut guard);
     let pos = if let Some(i) = guard.iter().position(|b| is_same_object(env, b.owner as jobject, owner)) {
         i
     } else {
+        field_store_cleanup(env, &mut guard);
         let weak = new_weak_global_ref(env, owner);
         if weak.is_null() {
             if let StoredV::R(r) = stored {
@@ -772,7 +799,7 @@ unsafe fn field_store_put(env: *mut JniEnv, owner: jobject, key: &[u8], kind: Ki
 
 unsafe fn jni_get_field(env: *mut JniEnv, obj: jobject, cls_name: &[u8], name: &[u8], sig: &[u8], kind: Kind) -> V {
     if moved_field(cls_name, name, sig) {
-        return field_store_get(env, obj, &field_key(trim_nul(cls_name), trim_nul(name), trim_nul(sig)), kind);
+        return with_field_key(cls_name, name, sig, |key| field_store_get(env, obj, key, kind));
     }
     let cls = find_class(env, cls_name);
     if cls.is_null() {
@@ -787,7 +814,7 @@ unsafe fn jni_get_field(env: *mut JniEnv, obj: jobject, cls_name: &[u8], name: &
 
 unsafe fn jni_put_field(env: *mut JniEnv, obj: jobject, cls_name: &[u8], name: &[u8], sig: &[u8], kind: Kind, value: V) {
     if moved_field(cls_name, name, sig) {
-        field_store_put(env, obj, &field_key(trim_nul(cls_name), trim_nul(name), trim_nul(sig)), kind, value);
+        with_field_key(cls_name, name, sig, |key| field_store_put(env, obj, key, kind, value));
         return;
     }
     let cls = find_class(env, cls_name);
@@ -808,7 +835,7 @@ unsafe fn jni_get_static(env: *mut JniEnv, cls_name: &[u8], name: &[u8], sig: &[
             return default_v(kind);
         }
         clinit_dispatch(env, trim_nul(cls_name), cls);
-        let r = field_store_get(env, cls, &field_key(trim_nul(cls_name), trim_nul(name), trim_nul(sig)), kind);
+        let r = with_field_key(cls_name, name, sig, |key| field_store_get(env, cls, key, kind));
         delete_local_ref(env, cls);
         return r;
     }
@@ -831,7 +858,7 @@ unsafe fn jni_put_static(env: *mut JniEnv, cls_name: &[u8], name: &[u8], sig: &[
             return;
         }
         clinit_dispatch(env, trim_nul(cls_name), cls);
-        field_store_put(env, cls, &field_key(trim_nul(cls_name), trim_nul(name), trim_nul(sig)), kind, value);
+        with_field_key(cls_name, name, sig, |key| field_store_put(env, cls, key, kind, value));
         delete_local_ref(env, cls);
         return;
     }
@@ -1129,6 +1156,242 @@ unsafe fn jni_catch_matches(env: *mut JniEnv, ex: jthrowable, cls_name: &[u8]) -
         return false;
     }
     r
+}
+
+#[inline]
+fn without_nul(b: &[u8]) -> &[u8] {
+    if b.last() == Some(&0) {
+        &b[..b.len() - 1]
+    } else {
+        b
+    }
+}
+
+enum ConcatSeg<'a> {
+    Lit(&'a [u8]),
+    Arg(usize, Kind),
+}
+
+struct RecordComp<'a> {
+    name: &'a [u8],
+    sig: &'a [u8],
+    kind: Kind,
+}
+
+unsafe fn new_object_raw(env: *mut JniEnv, cls: jclass, mid: jmethodID, args: &[JValue]) -> jobject {
+    type F = unsafe extern "system" fn(*mut JniEnv, jclass, jmethodID, *const JValue) -> jobject;
+    let f = jni_fn!(env, F_NewObjectA, F);
+    f(env, cls, mid, args.as_ptr())
+}
+
+unsafe fn string_value_of(env: *mut JniEnv, kind: Kind, value: JValue) -> jstring {
+    let (sig, arg) = match kind {
+        Kind::Boolean => (b"(Z)Ljava/lang/String;\0".as_slice(), JValue { z: value.z }),
+        Kind::Byte => (b"(B)Ljava/lang/String;\0".as_slice(), JValue { b: value.b }),
+        Kind::Char => (b"(C)Ljava/lang/String;\0".as_slice(), JValue { c: value.c }),
+        Kind::Short => (b"(S)Ljava/lang/String;\0".as_slice(), JValue { s: value.s }),
+        Kind::Int => (b"(I)Ljava/lang/String;\0".as_slice(), JValue { i: value.i }),
+        Kind::Long => (b"(J)Ljava/lang/String;\0".as_slice(), JValue { j: value.j }),
+        Kind::Float => (b"(F)Ljava/lang/String;\0".as_slice(), JValue { f: value.f }),
+        Kind::Double => (b"(D)Ljava/lang/String;\0".as_slice(), JValue { d: value.d }),
+        Kind::Ref => (b"(Ljava/lang/Object;)Ljava/lang/String;\0".as_slice(), JValue { l: value.l }),
+        Kind::Void => return null_mut(),
+    };
+    vr(jni_invoke_static(env, b"java/lang/String\0", b"valueOf\0", sig, Kind::Ref, &[arg]))
+}
+
+unsafe fn j2n_concat(env: *mut JniEnv, segs: &[ConcatSeg], args: &[JValue]) -> jstring {
+    let cls = find_class(env, b"java/lang/StringBuilder\0");
+    if cls.is_null() {
+        return null_mut();
+    }
+    let init = get_method_id(env, cls, b"<init>\0", b"()V\0");
+    let append = get_method_id(env, cls, b"append\0", b"(Ljava/lang/String;)Ljava/lang/StringBuilder;\0");
+    let to_str = get_method_id(env, cls, b"toString\0", b"()Ljava/lang/String;\0");
+    if init.is_null() || append.is_null() || to_str.is_null() {
+        return null_mut();
+    }
+    let sb = new_object_raw(env, cls, init, &[]);
+    if sb.is_null() {
+        return null_mut();
+    }
+    let empty = [JValue { l: null_mut() }];
+    for seg in segs {
+        let s = match *seg {
+            ConcatSeg::Lit(lit) => new_string_utf_raw(env, lit),
+            ConcatSeg::Arg(idx, kind) => {
+                let arg = *args.get(idx).unwrap_or(&JValue { l: null_mut() });
+                string_value_of(env, kind, arg)
+            }
+        };
+        if s.is_null() {
+            delete_local_ref(env, sb);
+            return null_mut();
+        }
+        let append_args = [JValue { l: s }];
+        call_virtual_raw(env, sb, append, append_args.as_ptr(), Kind::Ref);
+        delete_local_ref(env, s);
+        if !exception_occurred(env).is_null() {
+            delete_local_ref(env, sb);
+            return null_mut();
+        }
+    }
+    let out = vr(call_virtual_raw(env, sb, to_str, empty.as_ptr(), Kind::Ref));
+    delete_local_ref(env, sb);
+    out
+}
+
+unsafe fn get_field_value(env: *mut JniEnv, obj: jobject, cls: jclass, comp: &RecordComp) -> JValue {
+    let fid = get_field_id(env, cls, comp.name, comp.sig);
+    if fid.is_null() {
+        return JValue { l: null_mut() };
+    }
+    let v = field_get_raw(env, obj, fid, comp.kind, false);
+    match comp.kind {
+        Kind::Boolean => JValue { z: vi(v) as u8 },
+        Kind::Byte => JValue { b: vi(v) as i8 },
+        Kind::Char => JValue { c: vi(v) as u16 },
+        Kind::Short => JValue { s: vi(v) as i16 },
+        Kind::Int => JValue { i: vi(v) },
+        Kind::Long => JValue { j: vl(v) },
+        Kind::Float => JValue { f: vf(v) },
+        Kind::Double => JValue { d: vd(v) },
+        Kind::Ref => JValue { l: vr(v) },
+        Kind::Void => JValue { l: null_mut() },
+    }
+}
+
+unsafe fn j2n_record_to_string(env: *mut JniEnv, this: jobject, class_name: &[u8], comps: &[RecordComp]) -> jstring {
+    let cls = find_class(env, class_name);
+    if cls.is_null() {
+        return null_mut();
+    }
+    let short = class_name
+        .iter()
+        .rposition(|&b| b == b'/' || b == b'$')
+        .map(|i| &class_name[i + 1..])
+        .unwrap_or(class_name);
+    let mut head = Vec::with_capacity(short.len() + 2);
+    head.extend_from_slice(without_nul(short));
+    head.push(b'[');
+    head.push(0);
+    let mut labels: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
+    let mut args: Vec<JValue> = Vec::with_capacity(comps.len());
+    for (i, comp) in comps.iter().enumerate() {
+        let name = without_nul(comp.name);
+        let mut label = Vec::with_capacity(name.len() + 4);
+        if i > 0 {
+            label.extend_from_slice(b", ");
+        }
+        label.extend_from_slice(name);
+        label.push(b'=');
+        label.push(0);
+        labels.push(label);
+        args.push(get_field_value(env, this, cls, comp));
+    }
+    let tail: &[u8] = b"]\0";
+    let mut segs: Vec<ConcatSeg> = Vec::with_capacity(comps.len() * 2 + 2);
+    segs.push(ConcatSeg::Lit(&head));
+    for (i, comp) in comps.iter().enumerate() {
+        segs.push(ConcatSeg::Lit(&labels[i]));
+        segs.push(ConcatSeg::Arg(i, comp.kind));
+    }
+    segs.push(ConcatSeg::Lit(tail));
+    j2n_concat(env, &segs, &args)
+}
+
+unsafe fn j2n_record_hash(env: *mut JniEnv, this: jobject, class_name: &[u8], comps: &[RecordComp]) -> i32 {
+    let cls = find_class(env, class_name);
+    if cls.is_null() {
+        return 0;
+    }
+    let empty = [JValue { l: null_mut() }];
+    let mut result: i32 = 1;
+    for comp in comps {
+        let v = field_get_raw(env, this, get_field_id(env, cls, comp.name, comp.sig), comp.kind, false);
+        let part = match comp.kind {
+            Kind::Boolean => if vi(v) != 0 { 1231 } else { 1237 },
+            Kind::Byte | Kind::Char | Kind::Short | Kind::Int => vi(v),
+            Kind::Long => {
+                let x = vl(v) as u64;
+                ((x ^ (x >> 32)) as u32) as i32
+            }
+            Kind::Float => {
+                let f = vf(v);
+                if f.is_nan() { 0x7fc0_0000u32 as i32 } else { f.to_bits() as i32 }
+            }
+            Kind::Double => {
+                let d = vd(v);
+                let bits = if d.is_nan() { 0x7ff8_0000_0000_0000u64 } else { d.to_bits() };
+                ((bits ^ (bits >> 32)) as u32) as i32
+            }
+            Kind::Ref => {
+                let o = vr(v);
+                if o.is_null() {
+                    0
+                } else {
+                    vi(jni_invoke_virtual(env, o, b"java/lang/Object\0", b"hashCode\0", b"()I\0", Kind::Int, &empty))
+                }
+            }
+            Kind::Void => 0,
+        };
+        result = result.wrapping_mul(31).wrapping_add(part);
+    }
+    result
+}
+
+unsafe fn j2n_record_equals(env: *mut JniEnv, this: jobject, other: jobject, class_name: &[u8], comps: &[RecordComp]) -> u8 {
+    if is_same_object(env, this, other) {
+        return 1;
+    }
+    if other.is_null() {
+        return 0;
+    }
+    let cls = find_class(env, class_name);
+    if cls.is_null() || !is_instance_of(env, other, cls) {
+        return 0;
+    }
+    let empty = [JValue { l: null_mut() }];
+    for comp in comps {
+        let fid = get_field_id(env, cls, comp.name, comp.sig);
+        if fid.is_null() {
+            return 0;
+        }
+        let a = field_get_raw(env, this, fid, comp.kind, false);
+        let b = field_get_raw(env, other, fid, comp.kind, false);
+        let eq = match comp.kind {
+            Kind::Boolean | Kind::Byte | Kind::Char | Kind::Short | Kind::Int => vi(a) == vi(b),
+            Kind::Long => vl(a) == vl(b),
+            Kind::Float => {
+                let x = vf(a);
+                let y = vf(b);
+                (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+            }
+            Kind::Double => {
+                let x = vd(a);
+                let y = vd(b);
+                (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+            }
+            Kind::Ref => {
+                let x = vr(a);
+                let y = vr(b);
+                if is_same_object(env, x, y) {
+                    true
+                } else if x.is_null() || y.is_null() {
+                    false
+                } else {
+                    let arg = [JValue { l: y }];
+                    vi(jni_invoke_virtual(env, x, b"java/lang/Object\0", b"equals\0", b"(Ljava/lang/Object;)Z\0", Kind::Boolean, &arg)) != 0
+                }
+            }
+            Kind::Void => true,
+        };
+        if !eq {
+            return 0;
+        }
+    }
+    let _ = empty;
+    1
 }
 
 #[inline]

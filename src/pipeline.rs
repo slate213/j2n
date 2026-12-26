@@ -1,6 +1,6 @@
 use crate::bytecode::{decode, Insn, InsnKind};
 use crate::classfile::{
-    parse_code_attr, ClassFile, CodeInfo, Member, ACC_ABSTRACT, ACC_INTERFACE, ACC_NATIVE,
+    parse_code_attr, ClassFile, CodeInfo, ExceptionEntry, Member, ACC_ABSTRACT, ACC_INTERFACE, ACC_NATIVE,
     ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC,
 };
 const ACC_PUBLIC: u16 = 0x0001;
@@ -8,7 +8,10 @@ use crate::descriptor::{hidden_descriptor, parse_method_descriptor};
 use crate::filter::MethodFilter;
 use crate::loader::{embedded_loader, plain_loader};
 use crate::runtime_rs::RUNTIME;
-use crate::translate::{jni_symbol, translate_constructor_body, translate_helper_body, translate_method};
+use crate::translate::{
+    jni_symbol, translate_constructor_body, translate_helper_body, translate_method,
+    translate_record_method,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -77,6 +80,7 @@ struct ClassOutcome {
     changed: bool,
     converted: usize,
     skipped: usize,
+    skip_reasons: Vec<String>,
 }
 
 struct ClinitGuard {
@@ -329,6 +333,91 @@ fn clinit_bridge_code(
     Ok((code, 1, original_max_locals.max(1)))
 }
 
+fn prepend_ensure_to_code(
+    cf: &mut ClassFile,
+    original: &CodeInfo,
+) -> Result<CodeInfo, String> {
+    let ensure_ref = cf.add_methodref(b"dev/j2n/Loader", b"ensure", b"()V");
+    let mut prefix = vec![0xb8];
+    prefix.extend_from_slice(&ensure_ref.to_be_bytes());
+    prefix.push(0x00);
+    let shift = prefix.len();
+    let mut code = prefix;
+    code.extend_from_slice(&original.code);
+    if let Ok(insns) = decode(&original.code) {
+        for insn in &insns {
+            let p = shift + insn.pc;
+            match insn.op {
+                0x99..=0xa8 | 0xc6 | 0xc7 | 0xc9 => {
+                    let off = i16::from_be_bytes([code[p + 1], code[p + 2]]);
+                    let shifted = off + shift as i16;
+                    code[p + 1..p + 3].copy_from_slice(&shifted.to_be_bytes());
+                }
+                0xaa | 0xab => {
+                    let base = (p + 4) & !3;
+                    let default = i32::from_be_bytes([
+                        code[base], code[base + 1], code[base + 2], code[base + 3],
+                    ]);
+                    let shifted = default + shift as i32;
+                    code[base..base + 4].copy_from_slice(&shifted.to_be_bytes());
+                    if insn.op == 0xaa {
+                        let low = i32::from_be_bytes([
+                            code[base + 4], code[base + 5], code[base + 6], code[base + 7],
+                        ]);
+                        let high = i32::from_be_bytes([
+                            code[base + 8], code[base + 9], code[base + 10], code[base + 11],
+                        ]);
+                        let count = (high as i64 - low as i64 + 1) as usize;
+                        for i in 0..count {
+                            let q = base + 12 + i * 4;
+                            if q + 4 > code.len() {
+                                break;
+                            }
+                            let off = i32::from_be_bytes([
+                                code[q], code[q + 1], code[q + 2], code[q + 3],
+                            ]);
+                            let shifted = off + shift as i32;
+                            code[q..q + 4].copy_from_slice(&shifted.to_be_bytes());
+                        }
+                    } else {
+                        let npairs = i32::from_be_bytes([
+                            code[base + 4], code[base + 5], code[base + 6], code[base + 7],
+                        ]);
+                        for i in 0..npairs.max(0) as usize {
+                            let q = base + 8 + i * 8 + 4;
+                            if q + 4 > code.len() {
+                                break;
+                            }
+                            let off = i32::from_be_bytes([
+                                code[q], code[q + 1], code[q + 2], code[q + 3],
+                            ]);
+                            let shifted = off + shift as i32;
+                            code[q..q + 4].copy_from_slice(&shifted.to_be_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let exceptions = original
+        .exceptions
+        .iter()
+        .map(|e| ExceptionEntry {
+            start_pc: e.start_pc + shift as u16,
+            end_pc: e.end_pc + shift as u16,
+            handler_pc: e.handler_pc + shift as u16,
+            catch_type: e.catch_type,
+        })
+        .collect();
+    Ok(CodeInfo {
+        max_stack: original.max_stack.max(1),
+        max_locals: original.max_locals,
+        code,
+        exceptions,
+    })
+}
+
 fn process_class(
     cf: &mut ClassFile,
     filter: &MethodFilter,
@@ -337,8 +426,6 @@ fn process_class(
     keep_clinit: bool,
     guards: &mut Vec<ClinitGuard>,
 ) -> Result<ClassOutcome, String> {
-    let original_cf = cf.clone();
-    let rust_start = rust_functions.len();
     let class_name = cf.class_name()?.to_vec();
     let parent = if cf.super_class == 0 {
         None
@@ -352,6 +439,7 @@ fn process_class(
     let mut ctor_helper_descs: Vec<Vec<u8>> = Vec::new();
     let mut converted = 0usize;
     let mut skipped = 0usize;
+    let mut skip_reasons: Vec<String> = Vec::new();
     let mut clinit_idx = None;
 
     for idx in 0..n_methods {
@@ -371,31 +459,44 @@ fn process_class(
         }
         if is_interface {
             skipped += 1;
+            skip_reasons.push(format!(
+                "{}.{}: interface method cannot be native",
+                String::from_utf8_lossy(&class_name),
+                String::from_utf8_lossy(&name)
+            ));
             continue;
         }
         let original_code = match parse_code_attr(cf, &method)? {
             Some(code) => code,
             None => continue,
         };
+        let desc = cf.member_desc(&method)?.to_vec();
+        let label = format!(
+            "{}.{}{}",
+            String::from_utf8_lossy(&class_name),
+            String::from_utf8_lossy(&name),
+            String::from_utf8_lossy(&desc)
+        );
         if name == b"<init>" {
             let insns = match decode(&original_code.code) {
                 Ok(insns) => insns,
-                Err(_) => {
+                Err(e) => {
                     skipped += 1;
+                    skip_reasons.push(format!("{}: decode: {}", label, e));
                     continue;
                 }
             };
             let split = match constructor_split_pc(cf, &original_code, &insns) {
                 Ok(split) => split,
-                Err(_) => {
+                Err(e) => {
                     skipped += 1;
+                    skip_reasons.push(format!("{}: constructor: {}", label, e));
                     continue;
                 }
             };
             match translate_constructor_body(cf, &method, &ctor_helper, split, Some(guard_symbol)) {
                 Ok(func) => {
                     rust_functions.push(func.rust);
-                    let desc = cf.member_desc(&method)?.to_vec();
                     let (bridge, max_stack, max_locals) = constructor_bridge_code(
                         cf,
                         &original_code,
@@ -417,17 +518,30 @@ fn process_class(
                     cf.set_method_code(idx, Some(&ci))?;
                     converted += 1;
                 }
-                Err(_) => skipped += 1,
+                Err(e) => {
+                    skipped += 1;
+                    skip_reasons.push(format!("{}: translate: {}", label, e));
+                }
             }
         } else {
-            match translate_method(cf, &method, Some(guard_symbol)) {
+            let translated = match translate_method(cf, &method, Some(guard_symbol)) {
+                Ok(func) => Ok(func),
+                Err(e) if e.contains("invokedynamic is not supported") => {
+                    translate_record_method(cf, &method)
+                }
+                Err(e) => Err(e),
+            };
+            match translated {
                 Ok(func) => {
                     rust_functions.push(func.rust);
                     cf.methods[idx].access_flags |= ACC_NATIVE;
                     cf.set_method_code(idx, None)?;
                     converted += 1;
                 }
-                Err(_) => skipped += 1,
+                Err(e) => {
+                    skipped += 1;
+                    skip_reasons.push(format!("{}: translate: {}", label, e));
+                }
             }
         }
     }
@@ -457,14 +571,15 @@ fn process_class(
                     cf.set_method_code(idx, Some(&ci))?;
                     converted += 1;
                 }
-                Err(_) => {
-                    *cf = original_cf;
-                    rust_functions.truncate(rust_start);
-                    return Ok(ClassOutcome {
-                        changed: false,
-                        converted: 0,
-                        skipped: skipped + converted,
-                    });
+                Err(e) => {
+                    skipped += 1;
+                    skip_reasons.push(format!(
+                        "{}.<clinit>: translate: {} (kept as bytecode)",
+                        String::from_utf8_lossy(&class_name),
+                        e
+                    ));
+                    let ci = prepend_ensure_to_code(cf, &original_code)?;
+                    cf.set_method_code(idx, Some(&ci))?;
                 }
             }
         } else {
@@ -506,6 +621,7 @@ fn process_class(
         changed: converted > 0,
         converted,
         skipped,
+        skip_reasons,
     })
 }
 
@@ -842,6 +958,19 @@ fn write_phases_report(body: &mut String, phases: &PhaseTimings) {
     let _ = writeln!(body, "{}", phases.report());
 }
 
+fn write_skip_reasons(body: &mut String, reasons: &[String]) {
+    if reasons.is_empty() {
+        return;
+    }
+    let _ = writeln!(body, "skipped_details:");
+    for reason in reasons.iter().take(200) {
+        let _ = writeln!(body, "  - {}", reason);
+    }
+    if reasons.len() > 200 {
+        let _ = writeln!(body, "  ... ({} more)", reasons.len() - 200);
+    }
+}
+
 fn write_jar(
     path: &Path,
     entries: &[(String, Vec<u8>)],
@@ -917,6 +1046,22 @@ fn strip_moved_fields(
                 Err(_) => continue,
             };
             if !converted_classes.contains(&class_name) {
+                continue;
+            }
+            let has_bootstrap = cf
+                .attributes
+                .iter()
+                .any(|a| cf.attr_name(a).map_or(false, |n| n == b"BootstrapMethods"));
+            let has_indy = cf.methods.iter().any(|m| {
+                parse_code_attr(&cf, m)
+                    .ok()
+                    .flatten()
+                    .map_or(false, |c| {
+                        decode(&c.code)
+                            .map_or(false, |insns| insns.iter().any(|i| i.op == 0xba))
+                    })
+            });
+            if has_bootstrap || has_indy || (cf.access_flags as u32) & 0x10000 != 0 {
                 continue;
             }
             let mut keep = Vec::with_capacity(cf.fields.len());
@@ -1075,6 +1220,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         guards: Vec<ClinitGuard>,
         outcome: Option<ClassOutcome>,
         error: Option<String>,
+        skip_reasons: Vec<String>,
         class_name: Option<Vec<u8>>,
     }
 
@@ -1088,6 +1234,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             guards: Vec::new(),
             outcome: None,
             error: None,
+            skip_reasons: Vec::new(),
             class_name: None,
         };
         w.log_lines.push(format!(
@@ -1114,6 +1261,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
                         w.class_name = cf.class_name().ok().map(|n| n.to_vec());
                         w.data = cf.to_bytes();
                     }
+                    w.skip_reasons = outcome.skip_reasons.clone();
                     w.outcome = Some(outcome);
                 }
                 Err(e) => {
@@ -1123,6 +1271,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             }
         } else {
             w.log_lines.push("  -> skipped (unable to parse class file)".to_string());
+            w.skip_reasons.push(format!("{}: unable to parse class file", name));
         }
         w
     };
@@ -1172,11 +1321,13 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
     let mut skipped_methods = 0usize;
     let mut converted_classes = 0usize;
     let mut converted_class_names: HashSet<Vec<u8>> = HashSet::new();
+    let mut skip_reasons: Vec<String> = Vec::new();
     let mut class_error: Option<String> = None;
     for w in results {
         for line in &w.log_lines {
             log(line);
         }
+        skip_reasons.extend(w.skip_reasons);
         if class_error.is_none() {
             if let Some(err) = w.error {
                 class_error = Some(err);
@@ -1215,21 +1366,6 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         write_jar(&output_jar, &entries, &[])?;
         log(&format!("Wrote {}", output_jar.display()));
         log(&format!("Total time: {:.2}s", started.elapsed().as_secs_f64()));
-        if opts.debug_report {
-            let report_path = opts.output.join("j2n-debug.txt");
-            let mut body = String::new();
-            let _ = writeln!(body, "j2n debug report");
-            let _ = writeln!(body, "version: {}", env!("CARGO_PKG_VERSION"));
-            let _ = writeln!(body, "input: {}", opts.jar.display());
-            let _ = writeln!(body, "output: {}", output_jar.display());
-            let _ = writeln!(body, "converted_methods: {}", converted_methods);
-            let _ = writeln!(body, "converted_classes: {}", converted_classes);
-            let _ = writeln!(body, "skipped_methods: {}", skipped_methods);
-            let _ = writeln!(body, "total_seconds: {:.2}", started.elapsed().as_secs_f64());
-            fs::write(&report_path, body)
-                .map_err(|e| format!("failed to write {}: {}", report_path.display(), e))?;
-            log(&format!("Wrote debug report: {}", report_path.display()));
-        }
         phases.total = started.elapsed().as_secs_f64();
         if opts.debug_report {
             let report_path = opts.output.join("j2n-debug.txt");
@@ -1243,6 +1379,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
             let _ = writeln!(body, "skipped_methods: {}", skipped_methods);
             let _ = writeln!(body, "cache_hit: {}", false);
             write_phases_report(&mut body, &phases);
+            write_skip_reasons(&mut body, &skip_reasons);
             fs::write(&report_path, body)
                 .map_err(|e| format!("failed to write {}: {}", report_path.display(), e))?;
             log(&format!("Wrote debug report: {}", report_path.display()));
@@ -1582,6 +1719,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(&str)) -> Result<RunResult, Strin
         let _ = writeln!(body, "cache_hit: {}", cache_hit);
         let _ = writeln!(body, "compile_seconds: {:.2}", phases.rustc);
         write_phases_report(&mut body, &phases);
+        write_skip_reasons(&mut body, &skip_reasons);
         fs::write(&report_path, body)
             .map_err(|e| format!("failed to write {}: {}", report_path.display(), e))?;
         log(&format!("Wrote debug report: {}", report_path.display()));

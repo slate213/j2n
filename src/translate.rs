@@ -45,6 +45,56 @@ pub fn translate_method(
     translate_body(class, method, &name, &desc, is_static, 0, clinit_guard)
 }
 
+pub fn translate_record_method(
+    class: &ClassFile,
+    method: &Member,
+) -> Result<TranslatedFunction, String> {
+    let name = class.member_name(method)?;
+    let desc = class.member_desc(method)?;
+    let kind = match (name, desc) {
+        (b"toString", b"()Ljava/lang/String;") => 0,
+        (b"hashCode", b"()I") => 1,
+        (b"equals", b"(Ljava/lang/Object;)Z") => 2,
+        _ => return Err("invokedynamic is not supported".to_string()),
+    };
+    let comps = class
+        .record_components()?
+        .ok_or_else(|| "missing Record attribute".to_string())?;
+    let mut comp_decls = Vec::with_capacity(comps.len());
+    for (cname, cdesc) in &comps {
+        let ty = parse_field_descriptor(cdesc)?;
+        comp_decls.push(format!(
+            "RecordComp {{ name: {}, sig: {}, kind: Kind::{:?} }}",
+            cstr_lit(cname),
+            cstr_lit(cdesc),
+            ty.kind
+        ));
+    }
+    let symbol = jni_symbol(class.class_name()?, name, desc);
+    let cls_lit = cstr_lit(class.class_name()?);
+    let mut sig = String::from("env: *mut JniEnv, _clazz: jclass");
+    if kind == 2 {
+        sig.push_str(", _p0: jobject");
+    }
+    let ret = match kind {
+        0 => "jstring",
+        1 => "i32",
+        _ => "u8",
+    };
+    let call = match kind {
+        0 => format!("j2n_record_to_string(env, _clazz, {}, &comps)", cls_lit),
+        1 => format!("j2n_record_hash(env, _clazz, {}, &comps)", cls_lit),
+        _ => format!("j2n_record_equals(env, _clazz, _p0, {}, &comps)", cls_lit),
+    };
+    let mut b = String::new();
+    let _ = writeln!(b, "#[no_mangle]");
+    let _ = writeln!(b, "pub unsafe extern \"system\" fn {}({}) -> {} {{", symbol, sig, ret);
+    let _ = writeln!(b, "    let comps: &[RecordComp] = &[{}];", comp_decls.join(", "));
+    let _ = writeln!(b, "    {}", call);
+    b.push_str("}\n");
+    Ok(TranslatedFunction { rust: b })
+}
+
 pub fn translate_constructor_body(
     class: &ClassFile,
     method: &Member,
@@ -213,6 +263,22 @@ fn cstr_lit(bytes: &[u8]) -> String {
     s
 }
 
+fn byte_lit(bytes: &[u8]) -> String {
+    let mut s = String::from("b\"");
+    for &b in bytes {
+        match b {
+            b'\\' => s.push_str("\\\\"),
+            b'"' => s.push_str("\\\""),
+            0x20..=0x7e => s.push(b as char),
+            _ => {
+                let _ = write!(s, "\\x{:02x}", b);
+            }
+        }
+    }
+    s.push_str("\\0\"");
+    s
+}
+
 fn v_extract(kind: Kind, var: &str) -> String {
     match kind {
         Kind::Long => format!("vl({})", var),
@@ -351,18 +417,12 @@ impl<'a> MethodTranslator<'a> {
             max_stack, max_stack
         );
         self.line("    let mut sp: usize = 0;");
-        self.line("    let mut state: u32 = 0;");
-        if self.has_handlers {
-            self.line("    let mut exc_off: u32 = 0;");
-        }
         for l in init.lines() {
             let _ = writeln!(self.b, "    {}", l);
         }
         if let Some(guard) = &self.clinit_guard {
             self.line(&format!("    {}(env, _clazz);", guard));
         }
-        self.line("    'exec: loop {");
-        self.line("        match state {");
 
         let mut entry = vec![false; insns.len()];
         entry[0] = true;
@@ -404,6 +464,31 @@ impl<'a> MethodTranslator<'a> {
                 _ => {}
             }
         }
+
+        let linear = !self.has_handlers && entry.iter().skip(1).all(|e| !*e);
+        if linear {
+            for (i, insn) in insns.iter().enumerate() {
+                self.pc = insn.pc;
+                self.next = if i + 1 < insns.len() {
+                    (i + 1) as u32
+                } else {
+                    self.fall_state
+                };
+                let falls = self.gen_insn(insn)?;
+                if !falls {
+                    break;
+                }
+            }
+            self.line("}");
+            return Ok(());
+        }
+
+        self.line("    let mut state: u32 = 0;");
+        if self.has_handlers {
+            self.line("    let mut exc_off: u32 = 0;");
+        }
+        self.line("    'exec: loop {");
+        self.line("        match state {");
 
         let mut i = 0usize;
         while i < insns.len() {
@@ -606,7 +691,7 @@ impl<'a> MethodTranslator<'a> {
             }
             0xb2..=0xb5 => self.gen_field(insn)?,
             0xb6..=0xb9 => self.gen_invoke(insn)?,
-            0xba => return Err("invokedynamic is not supported".to_string()),
+            0xba => self.gen_indy(insn)?,
             0xbb => self.gen_new(insn)?,
             0xbc => self.gen_newarray(insn)?,
             0xbd => self.gen_anewarray(insn)?,
@@ -1154,12 +1239,12 @@ impl<'a> MethodTranslator<'a> {
     }
 
     fn gen_invoke(&mut self, insn: &Insn) -> Result<(), String> {
+        if let InsnKind::InvokeDynamic { .. } = insn.kind {
+            return self.gen_indy(insn);
+        }
         let idx = match insn.kind {
             InsnKind::U16(i) => i,
             InsnKind::InvokeInterface { index } => index,
-            InsnKind::InvokeDynamic { .. } => {
-                return Err("invokedynamic is not supported".to_string());
-            }
             _ => return Err("bad invoke operand".to_string()),
         };
         let (owner, name, desc) = self.member_of(idx)?;
@@ -1210,6 +1295,96 @@ impl<'a> MethodTranslator<'a> {
             self.check_exc();
             self.line("push_v(&mut stack, &mut sp, _r);");
         }
+        Ok(())
+    }
+
+    fn gen_indy(&mut self, insn: &Insn) -> Result<(), String> {
+        let idx = match insn.kind {
+            InsnKind::InvokeDynamic { index } => index,
+            _ => return Err("bad invokedynamic operand".to_string()),
+        };
+        let (bs_idx, nat_idx) = match self.class.cp.get(idx as usize) {
+            Some(Cp::InvokeDynamic(b, n)) => (*b, *n),
+            _ => return Err("bad invokedynamic constant".to_string()),
+        };
+        let (name, desc) = self.class.cp_name_and_type(nat_idx)?;
+        if name != b"makeConcatWithConstants" && name != b"makeConcat" {
+            return Err("invokedynamic is not supported".to_string());
+        }
+        let (mh_idx, bs_args) = self.class.bootstrap_method(bs_idx)?;
+        let (owner, _, _) = self.class.resolve_method_handle(mh_idx)?;
+        if owner != b"java/lang/invoke/StringConcatFactory" {
+            return Err("invokedynamic is not supported".to_string());
+        }
+        let md = parse_method_descriptor(&desc)?;
+        let recipe: Vec<u8> = if name == b"makeConcat" {
+            vec![1u8; md.params.len()]
+        } else {
+            let first = *bs_args.first().ok_or_else(|| "missing concat recipe".to_string())?;
+            match self.class.cp.get(first as usize) {
+                Some(Cp::String(u)) => self.class.cp_utf8(*u)?.to_vec(),
+                _ => return Err("bad concat recipe".to_string()),
+            }
+        };
+        let mut static_consts: Vec<Vec<u8>> = Vec::new();
+        for &a in bs_args.iter().skip(1) {
+            let bytes = match self.class.cp.get(a as usize) {
+                Some(Cp::String(u)) => self.class.cp_utf8(*u)?.to_vec(),
+                Some(Cp::Integer(v)) => v.to_string().into_bytes(),
+                Some(Cp::Long(v)) => v.to_string().into_bytes(),
+                Some(Cp::Float(bits)) => f32::from_bits(*bits).to_string().into_bytes(),
+                Some(Cp::Double(bits)) => f64::from_bits(*bits).to_string().into_bytes(),
+                _ => return Err("unsupported concat constant".to_string()),
+            };
+            static_consts.push(bytes);
+        }
+        let mut segs: Vec<String> = Vec::new();
+        let mut literal: Vec<u8> = Vec::new();
+        let mut arg_idx = 0usize;
+        let mut const_idx = 0usize;
+        for &b in &recipe {
+            match b {
+                1 => {
+                    if !literal.is_empty() {
+                        segs.push(format!("ConcatSeg::Lit({})", byte_lit(&literal)));
+                        literal.clear();
+                    }
+                    let kind = md
+                        .params
+                        .get(arg_idx)
+                        .map(|t| t.kind)
+                        .ok_or_else(|| "bad concat recipe".to_string())?;
+                    segs.push(format!("ConcatSeg::Arg({}, Kind::{:?})", arg_idx, kind));
+                    arg_idx += 1;
+                }
+                2 => {
+                    let bytes = static_consts
+                        .get(const_idx)
+                        .ok_or_else(|| "bad concat constant placeholder".to_string())?;
+                    literal.extend_from_slice(bytes);
+                    const_idx += 1;
+                }
+                _ => literal.push(b),
+            }
+        }
+        if !literal.is_empty() {
+            segs.push(format!("ConcatSeg::Lit({})", byte_lit(&literal)));
+        }
+        let n = md.params.len();
+        for k in (0..n).rev() {
+            let _ = writeln!(self.b, "let _a{} = pop_v(&mut stack, &mut sp);", k);
+        }
+        let arg_exprs: Vec<String> = md
+            .params
+            .iter()
+            .enumerate()
+            .map(|(k, ty)| jv_ctor(ty.kind, &v_extract(ty.kind, &format!("_a{}", k))))
+            .collect();
+        let _ = writeln!(self.b, "let _segs: &[ConcatSeg] = &[{}];", segs.join(", "));
+        let _ = writeln!(self.b, "let _args: [JValue; {}] = [{}];", n, arg_exprs.join(", "));
+        self.line("let _r = j2n_concat(env, _segs, &_args);");
+        self.check_exc();
+        self.line("push_v(&mut stack, &mut sp, V::R(_r));");
         Ok(())
     }
 
